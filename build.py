@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,20 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _check_version_sync() -> None:
+    app_text = (ROOT / "app.py").read_text(encoding="utf-8")
+    m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', app_text, re.MULTILINE)
+    if not m:
+        raise RuntimeError("APP_VERSION not found in app.py")
+    app_ver = m.group(1).strip()
+    if app_ver != VERSION:
+        raise RuntimeError(
+            f"Version mismatch: VERSION={VERSION!r} vs app.py APP_VERSION={app_ver!r}"
+        )
+
+
 def main() -> None:
+    _check_version_sync()
     if BUILD.exists():
         shutil.rmtree(BUILD)
     if DIST.exists():
@@ -59,6 +73,10 @@ def main() -> None:
         "sounddevice",
         "--collect-all",
         "soundfile",
+        "--collect-data",
+        "_sounddevice_data",
+        "--collect-data",
+        "_soundfile_data",
         str(ROOT / "app.py"),
     ]
     print("Running:", " ".join(cmd))
@@ -76,7 +94,11 @@ def main() -> None:
         plugin_dir = ROOT / "antigravity-plugin"
         if plugin_dir.is_dir():
             for p in plugin_dir.rglob("*"):
-                if p.is_file() and "__pycache__" not in p.parts:
+                if (
+                    p.is_file()
+                    and "__pycache__" not in p.parts
+                    and p.suffix.lower() not in (".pyc", ".pyo")
+                ):
                     rel = p.relative_to(ROOT).as_posix()
                     zf.write(p, arcname=f"VoiceMemo/{rel}")
 

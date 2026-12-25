@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
@@ -18,9 +18,10 @@ ASSETS_DIR = BUNDLE_DIR / "assets"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from PyQt6.QtCore import QPoint, QSize, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QSize, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QComboBox,
     QFileDialog,
@@ -48,8 +49,10 @@ from audio_engine import (
 )
 from store import (
     DEFAULT_PROMPT_TEMPLATE,
+    DEFAULT_VIDEO_PROMPT_TEMPLATE,
     FFMPEG_PATH,
     SHORT_PROMPT_TEMPLATE,
+    SHORT_VIDEO_PROMPT_TEMPLATE,
     VALID_SPEEDS,
     VoiceStore,
     format_duration,
@@ -58,24 +61,39 @@ from store import (
 )
 from ui_widgets import (
     DeckItemRow,
+    ElidingLabel,
     FloatingPill,
     KeyCaptureButton,
     LiveWaveWidget,
+    RegionSelectorOverlay,
     SeekWaveformWidget,
     ToggleSwitch,
+    VideoItemRow,
+    VideoPreviewWidget,
     VuMeterWidget,
     make_app_icon,
     make_line_icon,
 )
 import updater
+from video_engine import (
+    VIDEO_PROFILES,
+    ScreenRecorder,
+    detect_capabilities,
+    list_monitors,
+)
 from win_helpers import (
     HOTKEY_QUICK_PRESETS,
+    REGION_HOTKEY_QUICK_PRESETS,
+    VIDEO_HOTKEY_QUICK_PRESETS,
     GlobalHotkeyManager,
     WakeListener,
     acquire_single_instance_or_wake,
     enable_dark_rounded_window,
+    get_foreground_window,
     is_vk_down,
     modifiers_down,
+    parse_hotkey,
+    restore_foreground_window,
     send_ctrl_v,
     set_autostart,
 )
@@ -103,6 +121,9 @@ QWidget {
 #brandDot {
     background-color: #FF5A36;
     border-radius: 3px;
+}
+#brandDot[mode="video"] {
+    background-color: #0EA5E9;
 }
 #brandTitle {
     font-size: 13px;
@@ -170,6 +191,16 @@ QWidget {
     border-color: rgba(34, 197, 94, 0.45);
     color: #4ADE80;
 }
+#statusBadge[mode="video_recording"] {
+    background-color: rgba(14, 165, 233, 0.16);
+    border-color: rgba(14, 165, 233, 0.48);
+    color: #38BDF8;
+}
+#statusBadge[mode="video_paused"] {
+    background-color: rgba(245, 158, 11, 0.15);
+    border-color: rgba(14, 165, 233, 0.50);
+    color: #FBBF24;
+}
 #timerLabel {
     font-family: "Cascadia Mono", "Consolas", monospace;
     font-size: 29px;
@@ -192,11 +223,23 @@ QWidget {
 #errorBanner {
     background-color: rgba(239, 68, 68, 0.14);
     border: 1px solid rgba(239, 68, 68, 0.48);
-    border-radius: 9px;
-    padding: 6px 10px;
-    color: #FECACA;
-    font-size: 11px;
+    border-radius: 8px;
 }
+#errorText {
+    color: #FECACA;
+    font-size: 10.5px;
+    background: transparent;
+    border: none;
+}
+#errorCloseBtn {
+    background: transparent;
+    border: none;
+    color: #FCA5A5;
+    font-size: 13px;
+    font-weight: 700;
+    padding: 0;
+}
+#errorCloseBtn:hover { color: #FFFFFF; }
 #chipBtn {
     background-color: #14161D;
     border: 1px solid #222630;
@@ -210,6 +253,11 @@ QWidget {
     background-color: rgba(255, 90, 54, 0.16);
     border-color: rgba(255, 90, 54, 0.52);
     color: #FF8D73;
+}
+#chipBtn[active_video="true"] {
+    background-color: rgba(14, 165, 233, 0.16);
+    border-color: rgba(14, 165, 233, 0.52);
+    color: #38BDF8;
 }
 #deckItem {
     background-color: transparent;
@@ -241,6 +289,13 @@ QWidget {
     font-size: 10.5px;
     font-weight: 700;
     color: #FF8C73;
+    background: transparent;
+}
+#deckItemDurActiveVideo {
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #38BDF8;
     background: transparent;
 }
 #deckItemMeta {
@@ -291,6 +346,26 @@ QPushButton#primaryBtn {
     padding: 7px 14px;
 }
 QPushButton#primaryBtn:hover { background-color: #FF7050; border-color: #FF7050; }
+QPushButton#primaryBtn:disabled { background-color: #3A221D; border-color: #4D2B24; color: #9C7870; }
+QPushButton#videoBtn {
+    background-color: #0EA5E9;
+    border: 1px solid #0EA5E9;
+    border-radius: 8px;
+    color: #FFFFFF;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 7px 12px;
+}
+QPushButton#videoBtn:hover { background-color: #38BDF8; border-color: #38BDF8; }
+QPushButton#videoBtn:disabled { background-color: #1A2B36; border-color: #223A4A; color: #6E8799; }
+QPushButton#iconActionBtn {
+    background-color: #191C24;
+    border: 1px solid #2B303D;
+    border-radius: 8px;
+    color: #D7DCE6;
+    padding: 0;
+}
+QPushButton#iconActionBtn:hover { border-color: #0EA5E9; background-color: rgba(14, 165, 233, 0.14); }
 QPushButton#ghostBtn {
     background-color: #191C24;
     border: 1px solid #2B303D;
@@ -335,6 +410,11 @@ QPushButton#segBtn[selected="true"] {
     background-color: #FF5A36;
     border-color: #FF5A36;
     color: #FFFFFF;
+}
+QPushButton#segBtn:disabled {
+    background-color: #0B0D12;
+    border-color: #1A1D25;
+    color: #4A505E;
 }
 QPushButton#navBtn {
     background: transparent;
@@ -391,11 +471,13 @@ QLabel#monoOk {
     background: transparent;
 }
 QScrollArea { background: transparent; border: none; }
+QStackedWidget { background: transparent; border: none; }
 #listInner { background: transparent; }
 #transparentWrap { background: transparent; border: none; }
-QScrollBar:vertical { background: transparent; width: 5px; margin: 0; }
+QScrollBar:vertical { background: transparent; border: none; width: 5px; margin: 0; }
 QScrollBar::handle:vertical { background: #262B36; border-radius: 2px; min-height: 22px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
 """
 
 
@@ -435,8 +517,10 @@ def _setting_row(title: str, hint: str, right_widget: QWidget) -> QHBoxLayout:
 
 
 class VoiceMemoApp(QWidget):
-    save_finished = pyqtSignal(object, str, bool)
+    save_finished = pyqtSignal(object, str, bool, str)  # (rec, err, external, kind)
+    op_finished = pyqtSignal(str, str, str, bool)  # (op, kind, err, external)
     peaks_ready = pyqtSignal(str, list)
+    caps_ready = pyqtSignal(dict)
     update_checked = pyqtSignal(dict)
     update_progress = pyqtSignal(int)
     update_download_done = pyqtSignal(str, str)  # (new_exe_path, error)
@@ -444,20 +528,23 @@ class VoiceMemoApp(QWidget):
     def __init__(self, start_minimized: bool = False) -> None:
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(704, 496)
+        self.setFixedSize(724, 568)
         self.setWindowTitle("Voice Memo")
 
         self.store = VoiceStore()
         self.store.cleanup_old()
         self.recorder = AudioRecorder(self.store)
+        self.video_recorder = ScreenRecorder(self.store)
         self.player = AudioPlayer()
         self.mic_monitor = MicMonitor()
         self.icon_path = ASSETS_DIR / "voice_memo.ico"
 
         self._devices = list_input_devices()
+        self._monitors: list[dict[str, Any]] = list_monitors()
+        self._media_caps: dict[str, Any] = {}
         self._recordings: list[dict[str, Any]] = []
         self._selected: dict[str, Any] | None = None
-        self._filter = "all"  # all | new | noted
+        self._filter = "all"  # all | audio | video | new | noted
         self._search_text = ""
         self._confirm_delete = ""
         self._confirm_timer = QTimer(self)
@@ -477,6 +564,13 @@ class VoiceMemoApp(QWidget):
         self._drag_press: QPoint | None = None
         self._drag_origin: QPoint | None = None
         self._last_trigger_external = False
+        self._last_video_trigger_external = False
+        self._pending_region_external = False
+        self._pending_region_start = False
+        self._video_prev_hwnd = 0
+        self._busy_op = False
+        self._capture_suspended_hotkeys = False
+        self._update_check_busy = False
         self._peaks_pending: set[str] = set()
         self._update_info: dict[str, Any] | None = None
         self._update_busy = False
@@ -486,14 +580,26 @@ class VoiceMemoApp(QWidget):
         self._draft_fmt = str(self.store.get("format", "ogg"))
         self._draft_hk = str(self.store.get("hotkey", "Pause"))
         self._draft_hk_mode = str(self.store.get("hotkey_mode", "toggle"))
+        self._draft_video_hk = str(self.store.get("video_hotkey", "F10"))
+        self._draft_region_hk = str(self.store.get("video_region_hotkey", "Shift+F10"))
         self._draft_clean_days = int(self.store.get("auto_clean_days", 0))
+        self._draft_pill_behavior = str(self.store.get("pill_behavior", "on_record"))
+        self._draft_pill_position = str(self.store.get("pill_position", "top_center"))
 
         self.save_finished.connect(self._on_save_finished)
+        self.op_finished.connect(self._on_op_finished)
         self.peaks_ready.connect(self._on_peaks_ready)
+        self.caps_ready.connect(self._on_caps_ready)
         self.update_checked.connect(self._on_update_checked)
         self.update_progress.connect(self._on_update_progress)
         self.update_download_done.connect(self._on_update_download_done)
-        self.recorder.on_auto_stop = lambda rec, err: self.save_finished.emit(rec, err, True)
+        # Never force external=True on 15/30-min auto-stop (avoids pasting into unrelated apps).
+        self.recorder.on_auto_stop = lambda rec, err: self.save_finished.emit(rec, err, False, "audio")
+        self.video_recorder.on_auto_stop = lambda rec, err: self.save_finished.emit(rec, err, False, "video")
+
+        self._region_overlay = RegionSelectorOverlay()
+        self._region_overlay.region_selected.connect(self._on_region_selected)
+        self._region_overlay.cancelled.connect(self._on_region_cancelled)
 
         self._build_ui()
         self._build_pill()
@@ -508,16 +614,17 @@ class VoiceMemoApp(QWidget):
         self._load_settings_draft()
         self._sync_ui()
 
-        if self.store.get("show_pill", True):
-            self._position_pill()
-            self.pill.show()
+        self._position_pill()
+        self._sync_ui()
 
         if not start_minimized:
             self._center_on_primary()
             self.show()
 
         enable_dark_rounded_window(int(self.winId()))
-        # Non-blocking background update check via public GitHub Releases (no token needed)
+        # Clean leftover .old backup after self-update & check GitHub Releases (no token needed)
+        updater.cleanup_old_backups()
+        threading.Thread(target=self._probe_caps_worker, daemon=True).start()
         QTimer.singleShot(1800, lambda: self._start_update_check(manual=False))
 
     def _build_ui(self) -> None:
@@ -599,9 +706,9 @@ class VoiceMemoApp(QWidget):
         self._build_deck_page()
         self._build_settings_page()
 
-        QShortcut(QKeySequence("Space"), self, activated=self._on_space_shortcut)
-        QShortcut(QKeySequence("P"), self, activated=self._on_pause_shortcut)
-        QShortcut(QKeySequence("Escape"), self, activated=self._on_esc_shortcut)
+        self._sc_space = QShortcut(QKeySequence("Space"), self, activated=self._on_space_shortcut)
+        self._sc_pause = QShortcut(QKeySequence("P"), self, activated=self._on_pause_shortcut)
+        self._sc_esc = QShortcut(QKeySequence("Escape"), self, activated=self._on_esc_shortcut)
 
         self.setStyleSheet(DECK_QSS.replace("__CHEVRON_SVG__", CHEVRON_SVG_URL))
 
@@ -614,7 +721,7 @@ class VoiceMemoApp(QWidget):
         # Left library rail
         left = QFrame()
         left.setObjectName("leftRail")
-        left.setFixedWidth(252)
+        left.setFixedWidth(266)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(10, 10, 10, 9)
         ll.setSpacing(7)
@@ -626,11 +733,14 @@ class VoiceMemoApp(QWidget):
         ll.addWidget(self.inp_search)
 
         chip_row = QHBoxLayout()
-        chip_row.setSpacing(5)
+        chip_row.setSpacing(4)
         self.chip_btns: dict[str, QPushButton] = {}
-        for key, lbl in (("all", "Все"), ("new", "Новые"), ("noted", "С пометкой")):
+        for key, lbl in (("all", "Все"), ("audio", "ГС"), ("video", "Видео"), ("new", "Новые"), ("noted", "★")):
             b = QPushButton(lbl)
             b.setObjectName("chipBtn")
+            b.setStyleSheet("padding: 3px 7px; font-size: 10px;")
+            if key == "noted":
+                b.setToolTip("С пометкой")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=key: self._set_filter(k))
             self.chip_btns[key] = b
@@ -674,11 +784,24 @@ class VoiceMemoApp(QWidget):
         rl.setContentsMargins(16, 14, 16, 14)
         rl.setSpacing(11)
 
-        self.error_lbl = QLabel("")
-        self.error_lbl.setObjectName("errorBanner")
-        self.error_lbl.setWordWrap(True)
-        self.error_lbl.hide()
-        rl.addWidget(self.error_lbl)
+        self.error_bar = QFrame()
+        self.error_bar.setObjectName("errorBanner")
+        eb_lay = QHBoxLayout(self.error_bar)
+        eb_lay.setContentsMargins(9, 4, 6, 4)
+        eb_lay.setSpacing(6)
+        self.error_lbl = ElidingLabel("", Qt.TextElideMode.ElideRight)
+        self.error_lbl.setObjectName("errorText")
+        eb_lay.addWidget(self.error_lbl, 1)
+        btn_err_close = QPushButton("×")
+        btn_err_close.setObjectName("errorCloseBtn")
+        btn_err_close.setFixedSize(18, 18)
+        btn_err_close.setToolTip("Закрыть сообщение")
+        btn_err_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_err_close.clicked.connect(lambda: self._show_error(""))
+        eb_lay.addWidget(btn_err_close, 0)
+        self.error_bar.setFixedHeight(28)
+        self.error_bar.hide()
+        rl.addWidget(self.error_bar)
 
         # Live Recorder Card
         rec_card = QFrame()
@@ -697,6 +820,7 @@ class VoiceMemoApp(QWidget):
         hl.addWidget(self.status_badge)
         self.timer_lbl = QLabel("00:00.0")
         self.timer_lbl.setObjectName("timerLabel")
+        self.timer_lbl.setMinimumHeight(34)
         hl.addWidget(self.timer_lbl)
         head_r.addLayout(hl, 1)
 
@@ -722,14 +846,34 @@ class VoiceMemoApp(QWidget):
         rcl.addWidget(self.vu_meter)
 
         deck_row = QHBoxLayout()
-        deck_row.setSpacing(7)
-        self.btn_main_rec = QPushButton("Начать запись")
+        deck_row.setSpacing(6)
+        self.btn_main_rec = QPushButton("Запись ГС")
         self.btn_main_rec.setObjectName("primaryBtn")
         self.btn_main_rec.setIcon(make_line_icon("rec_dot", "#FFFFFF", 13))
         self.btn_main_rec.setIconSize(QSize(11, 11))
+        self.btn_main_rec.setToolTip("Записать сырое голосовое сообщение")
         self.btn_main_rec.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_main_rec.clicked.connect(lambda: self.toggle_recording(external=False))
+        self.btn_main_rec.clicked.connect(self._on_main_action_click)
         deck_row.addWidget(self.btn_main_rec)
+
+        self.btn_video_rec = QPushButton("Экран")
+        self.btn_video_rec.setObjectName("videoBtn")
+        self.btn_video_rec.setIcon(make_line_icon("video", "#FFFFFF", 14))
+        self.btn_video_rec.setIconSize(QSize(13, 13))
+        self.btn_video_rec.setToolTip("Записать экран со звуком")
+        self.btn_video_rec.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_video_rec.clicked.connect(lambda: self.toggle_video_recording(external=False))
+        deck_row.addWidget(self.btn_video_rec)
+
+        self.btn_region_rec = QPushButton("")
+        self.btn_region_rec.setObjectName("iconActionBtn")
+        self.btn_region_rec.setIcon(make_line_icon("crop", "#38BDF8", 15))
+        self.btn_region_rec.setIconSize(QSize(14, 14))
+        self.btn_region_rec.setFixedSize(31, 31)
+        self.btn_region_rec.setToolTip("Выделить область экрана для записи")
+        self.btn_region_rec.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_region_rec.clicked.connect(lambda: self.start_region_selection(external=False))
+        deck_row.addWidget(self.btn_region_rec)
 
         self.btn_pause = QPushButton("Пауза")
         self.btn_pause.setObjectName("ghostBtn")
@@ -748,20 +892,22 @@ class VoiceMemoApp(QWidget):
         deck_row.addWidget(self.btn_cancel)
 
         deck_row.addStretch(1)
-        self.key_badge = QLabel("Pause")
+        self.key_badge = ElidingLabel("", Qt.TextElideMode.ElideRight)
         self.key_badge.setObjectName("keycapBadge")
+        self.key_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.key_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         deck_row.addWidget(self.key_badge)
         rcl.addLayout(deck_row)
         rl.addWidget(rec_card)
 
-        # Clip Editor Card
+        # Clip Editor Card (Audio / Video stack)
         self.editor_card = QFrame()
         self.editor_card.setObjectName("deckCard")
         el = QVBoxLayout(self.editor_card)
         el.setContentsMargins(13, 11, 13, 11)
-        el.setSpacing(8)
+        el.setSpacing(0)
 
-        self.editor_empty = QLabel("Выбери запись слева или нажми Pause, чтобы записать первую.")
+        self.editor_empty = QLabel("Выбери запись слева или нажми клавишу записи (ГС / Экран).")
         self.editor_empty.setObjectName("subText")
         self.editor_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.editor_empty.setMinimumHeight(112)
@@ -776,13 +922,25 @@ class VoiceMemoApp(QWidget):
         eh = QHBoxLayout()
         ec = QVBoxLayout()
         ec.setSpacing(1)
-        self.ed_file = QLabel("")
+        self.ed_file = ElidingLabel("", Qt.TextElideMode.ElideMiddle)
         self.ed_file.setObjectName("editorFile")
-        self.ed_meta = QLabel("")
+        self.ed_meta = ElidingLabel("", Qt.TextElideMode.ElideRight)
         self.ed_meta.setObjectName("subText")
         ec.addWidget(self.ed_file)
         ec.addWidget(self.ed_meta)
         eh.addLayout(ec, 1)
+
+        self.btn_open_ext = QPushButton("Открыть")
+        self.btn_open_ext.setObjectName("ghostBtn")
+        self.btn_open_ext.setIcon(make_line_icon("open_ext", "#38BDF8", 13))
+        self.btn_open_ext.setIconSize(QSize(12, 12))
+        self.btn_open_ext.setFixedHeight(26)
+        self.btn_open_ext.setStyleSheet("padding: 0 9px; font-size: 10.5px;")
+        self.btn_open_ext.setToolTip("Открыть видео в системном плеере")
+        self.btn_open_ext.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_ext.clicked.connect(self._open_selected_video)
+        self.btn_open_ext.hide()
+        eh.addWidget(self.btn_open_ext)
 
         self.btn_speed = QPushButton("1×")
         self.btn_speed.setObjectName("ghostBtn")
@@ -797,18 +955,26 @@ class VoiceMemoApp(QWidget):
         btn_reveal.setObjectName("ghostBtn")
         btn_reveal.setFixedHeight(26)
         btn_reveal.setStyleSheet("padding: 0 9px; font-size: 10.5px;")
+        btn_reveal.setToolTip("Показать файл в Проводнике")
         btn_reveal.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_reveal.clicked.connect(self._reveal_selected)
         eh.addWidget(btn_reveal)
         ebl.addLayout(eh)
 
-        pl_row = QHBoxLayout()
+        self.media_stack = QStackedWidget()
+        self.media_stack.setFixedHeight(34)
+        # Page 0: audio waveform player
+        audio_wrap = QWidget()
+        audio_wrap.setObjectName("transparentWrap")
+        pl_row = QHBoxLayout(audio_wrap)
+        pl_row.setContentsMargins(0, 0, 0, 0)
         pl_row.setSpacing(9)
         self.btn_ed_play = QPushButton("")
         self.btn_ed_play.setObjectName("playRound")
         self.btn_ed_play.setIcon(make_line_icon("play", "#FFFFFF", 14))
         self.btn_ed_play.setIconSize(QSize(11, 11))
         self.btn_ed_play.setFixedSize(28, 28)
+        self.btn_ed_play.setToolTip("Прослушать / остановить")
         self.btn_ed_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ed_play.clicked.connect(self._play_selected)
         pl_row.addWidget(self.btn_ed_play)
@@ -822,30 +988,41 @@ class VoiceMemoApp(QWidget):
         self.ed_time.setMinimumWidth(68)
         self.ed_time.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         pl_row.addWidget(self.ed_time)
-        ebl.addLayout(pl_row)
+        self.media_stack.addWidget(audio_wrap)
+
+        # Page 1: video preview thumbnail
+        self.video_preview = VideoPreviewWidget()
+        self.video_preview.setFixedHeight(86)
+        self.video_preview.clicked.connect(self._open_selected_video)
+        self.media_stack.addWidget(self.video_preview)
+        ebl.addWidget(self.media_stack)
 
         self.inp_note = QLineEdit()
         self.inp_note.setPlaceholderText("Пометка вручную (Enter — сохранить)…")
+        self.inp_note.setToolTip("Короткая заметка к записи — Enter сохраняет")
         self.inp_note.setMaxLength(120)
         self.inp_note.editingFinished.connect(self._save_note)
         ebl.addWidget(self.inp_note)
 
         ea = QHBoxLayout()
         ea.setSpacing(6)
-        btn_copy = QPushButton("Скопировать в чат")
-        btn_copy.setObjectName("primaryBtn")
-        btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_copy.clicked.connect(lambda: self._selected and self._copy_record(self._selected, silent=False))
-        ea.addWidget(btn_copy, 1)
+        self.btn_ed_copy = QPushButton("Скопировать в чат")
+        self.btn_ed_copy.setObjectName("primaryBtn")
+        self.btn_ed_copy.setToolTip("Скопировать шаблон с путём к файлу в буфер")
+        self.btn_ed_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ed_copy.clicked.connect(lambda: self._selected and self._copy_record(self._selected, silent=False))
+        ea.addWidget(self.btn_ed_copy, 1)
 
-        btn_short = QPushButton("«чекни ГС»")
-        btn_short.setObjectName("ghostBtn")
-        btn_short.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_short.clicked.connect(self._copy_short_trigger)
-        ea.addWidget(btn_short)
+        self.btn_ed_short = QPushButton("«чекни ГС»")
+        self.btn_ed_short.setObjectName("ghostBtn")
+        self.btn_ed_short.setToolTip("Скопировать короткий триггер для MCP-плагина")
+        self.btn_ed_short.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ed_short.clicked.connect(self._copy_short_trigger)
+        ea.addWidget(self.btn_ed_short)
 
         self.btn_ed_del = QPushButton("Удалить")
         self.btn_ed_del.setObjectName("dangerBtn")
+        self.btn_ed_del.setToolTip("Удалить файл с диска (требует подтверждения)")
         self.btn_ed_del.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ed_del.clicked.connect(lambda: self._selected and self._delete_record(self._selected))
         ea.addWidget(self.btn_ed_del)
@@ -873,6 +1050,7 @@ class VoiceMemoApp(QWidget):
         self.nav_btns: list[QPushButton] = []
         nav_items = [
             "Звук и микрофон",
+            "Запись экрана",
             "Клавиша записи",
             "Вставка и шаблон",
             "Плавающая кнопка",
@@ -970,7 +1148,162 @@ class VoiceMemoApp(QWidget):
         l0.addStretch(1)
         self.set_stack.addWidget(t0)
 
-        # Tab 1: Hotkey
+        # Tab 1: Screen Recording (Video for AI)
+        tv_outer = QScrollArea()
+        tv_outer.setWidgetResizable(True)
+        tv_outer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tv_page, lv = self._make_tab("Запись экрана (для ИИ)")
+        tv_page.setObjectName("transparentWrap")
+        lv.setContentsMargins(0, 0, 6, 4)
+
+        cv1 = QFrame()
+        cv1.setObjectName("deckCard")
+        cv1l = QVBoxLayout(cv1)
+        cv1l.setContentsMargins(13, 11, 13, 11)
+        cv1l.setSpacing(9)
+        self.cmb_vprofile = QComboBox()
+        self.cmb_vprofile.setFixedWidth(238)
+        self.cmb_vprofile.setMinimumHeight(30)
+        for pk, pmeta in VIDEO_PROFILES.items():
+            self.cmb_vprofile.addItem(f"{pmeta['label']} ({pmeta['fps']} fps)", pk)
+        cv1l.addLayout(_setting_row("Профиль качества", "1080p чётко для кода и UI, портрет тоже бережёт", self.cmb_vprofile))
+
+        self.cmb_vsource = QComboBox()
+        self.cmb_vsource.setFixedWidth(238)
+        self.cmb_vsource.setMinimumHeight(30)
+        cv1l.addLayout(_setting_row("Что записывать", "Автовыбор экрана под мышкой, монитор или область", self.cmb_vsource))
+        cv1l.addWidget(_divider())
+
+        self.sw_vmic = ToggleSwitch(True)
+        cv1l.addLayout(_setting_row("Записывать микрофон", "Берёт сырой WASAPI-звук из раздела «Звук и микрофон»", self.sw_vmic))
+        self.sw_vcursor = ToggleSwitch(True)
+        cv1l.addLayout(_setting_row("Показывать курсор мыши", "Чтобы ИИ видел, куда ты тыкаешь", self.sw_vcursor))
+        lv.addWidget(cv1)
+
+        cv2 = QFrame()
+        cv2.setObjectName("deckCard")
+        cv2l = QVBoxLayout(cv2)
+        cv2l.setContentsMargins(13, 11, 13, 11)
+        cv2l.setSpacing(9)
+        self.vkey_cap = KeyCaptureButton(self._draft_video_hk)
+        self.vkey_cap.clicked.connect(self._suspend_hotkeys_for_capture)
+        self.vkey_cap.key_captured.connect(self._on_video_key_captured)
+        self.vkey_cap.installEventFilter(self)
+        cv2l.addLayout(_setting_row("Клавиша записи экрана", "Старт/стоп с авто-вставкой в чат", self.vkey_cap))
+        vp_row = QHBoxLayout()
+        vp_row.setSpacing(5)
+        for spec in VIDEO_HOTKEY_QUICK_PRESETS:
+            b = QPushButton(spec)
+            b.setObjectName("ghostBtn")
+            b.setStyleSheet("padding: 3px 8px; font-size: 10px;")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, s=spec: self._apply_video_preset_key(s))
+            vp_row.addWidget(b)
+        vp_row.addStretch(1)
+        cv2l.addLayout(vp_row)
+        cv2l.addWidget(_divider())
+
+        self.rkey_cap = KeyCaptureButton(self._draft_region_hk)
+        self.rkey_cap.clicked.connect(self._suspend_hotkeys_for_capture)
+        self.rkey_cap.key_captured.connect(self._on_region_key_captured)
+        self.rkey_cap.installEventFilter(self)
+        cv2l.addLayout(_setting_row("Клавиша выбора области", "Выдели прямоугольник мышкой (Esc — отмена)", self.rkey_cap))
+        rp_row = QHBoxLayout()
+        rp_row.setSpacing(5)
+        for spec in REGION_HOTKEY_QUICK_PRESETS:
+            b = QPushButton(spec)
+            b.setObjectName("ghostBtn")
+            b.setStyleSheet("padding: 3px 8px; font-size: 10px;")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, s=spec: self._apply_region_preset_key(s))
+            rp_row.addWidget(b)
+        rp_row.addStretch(1)
+        cv2l.addLayout(rp_row)
+        self.vhk_status = QLabel("")
+        self.vhk_status.setObjectName("monoOk")
+        self.vhk_status.setWordWrap(True)
+        cv2l.addWidget(self.vhk_status)
+        lv.addWidget(cv2)
+
+        cv3 = QFrame()
+        cv3.setObjectName("deckCard")
+        cv3l = QVBoxLayout(cv3)
+        cv3l.setContentsMargins(13, 11, 13, 11)
+        cv3l.setSpacing(9)
+        self.cmb_vbackend = QComboBox()
+        self.cmb_vbackend.setFixedWidth(238)
+        self.cmb_vbackend.setMinimumHeight(30)
+        for bk, blbl in (
+            ("auto", "Авто (рекомендуется)"),
+            ("ddagrab", "ddagrab (DXGI · основной экран)"),
+            ("gdigrab", "gdigrab (любой монитор / статика)"),
+            ("gfxcapture", "gfxcapture (WGC · динамичный экран)"),
+        ):
+            self.cmb_vbackend.addItem(blbl, bk)
+        cv3l.addLayout(_setting_row("Захват экрана", "Авто: DXGI на основном, gdigrab на портрете/областях", self.cmb_vbackend))
+
+        self.cmb_vencoder = QComboBox()
+        self.cmb_vencoder.setFixedWidth(238)
+        self.cmb_vencoder.setMinimumHeight(30)
+        for ek, elbl in (
+            ("auto", "Авто (NVENC / QSV / AMF / x264)"),
+            ("h264_nvenc", "h264_nvenc (NVIDIA GPU)"),
+            ("h264_qsv", "h264_qsv (Intel Quick Sync)"),
+            ("h264_amf", "h264_amf (AMD AMF)"),
+            ("libx264", "libx264 (CPU)"),
+        ):
+            self.cmb_vencoder.addItem(elbl, ek)
+        cv3l.addLayout(_setting_row("Кодировщик", "Без B-frames и lookahead для точной синхронизации", self.cmb_vencoder))
+        self.vcaps_lbl = QLabel("Проверяю движки ffmpeg…")
+        self.vcaps_lbl.setObjectName("setRowHint")
+        self.vcaps_lbl.setWordWrap(True)
+        cv3l.addWidget(self.vcaps_lbl)
+        lv.addWidget(cv3)
+
+        cv4 = QFrame()
+        cv4.setObjectName("deckCard")
+        cv4l = QVBoxLayout(cv4)
+        cv4l.setContentsMargins(13, 11, 13, 11)
+        cv4l.setSpacing(8)
+        vd_title = QLabel("Папка видео (пусто = VoiceInbox\\Video)")
+        vd_title.setObjectName("setRowTitle")
+        cv4l.addWidget(vd_title)
+        vdr = QHBoxLayout()
+        vdr.setSpacing(6)
+        self.inp_vdir = QLineEdit()
+        self.inp_vdir.setPlaceholderText("По умолчанию: <VoiceInbox>\\Video")
+        self.inp_vdir.setMinimumHeight(30)
+        vdr.addWidget(self.inp_vdir, 1)
+        btn_vpick = QPushButton("Выбрать")
+        btn_vpick.setObjectName("ghostBtn")
+        btn_vpick.clicked.connect(self._browse_video_dir)
+        vdr.addWidget(btn_vpick)
+        cv4l.addLayout(vdr)
+
+        vt_title = QLabel("Шаблон промпта для видео ({path} — путь к файлу)")
+        vt_title.setObjectName("setRowTitle")
+        cv4l.addWidget(vt_title)
+        self.inp_vtpl = QLineEdit()
+        self.inp_vtpl.setMinimumHeight(30)
+        cv4l.addWidget(self.inp_vtpl)
+        vtr = QHBoxLayout()
+        vtr.setSpacing(6)
+        b_vf = QPushButton("С путём к файлу")
+        b_vf.setObjectName("ghostBtn")
+        b_vf.clicked.connect(lambda: self.inp_vtpl.setText(DEFAULT_VIDEO_PROMPT_TEMPLATE))
+        b_vs = QPushButton("«чекни последнее видео»")
+        b_vs.setObjectName("ghostBtn")
+        b_vs.clicked.connect(lambda: self.inp_vtpl.setText(SHORT_VIDEO_PROMPT_TEMPLATE))
+        vtr.addWidget(b_vf)
+        vtr.addWidget(b_vs)
+        vtr.addStretch(1)
+        cv4l.addLayout(vtr)
+        lv.addWidget(cv4)
+        lv.addStretch(1)
+        tv_outer.setWidget(tv_page)
+        self.set_stack.addWidget(tv_outer)
+
+        # Tab 2: Hotkey
         t1, l1 = self._make_tab("Клавиша записи")
         c1 = QFrame()
         c1.setObjectName("deckCard")
@@ -978,7 +1311,9 @@ class VoiceMemoApp(QWidget):
         c1l.setContentsMargins(13, 12, 13, 12)
         c1l.setSpacing(11)
         self.key_cap = KeyCaptureButton(self._draft_hk)
+        self.key_cap.clicked.connect(self._suspend_hotkeys_for_capture)
         self.key_cap.key_captured.connect(self._on_key_captured)
+        self.key_cap.installEventFilter(self)
         c1l.addLayout(_setting_row("Глобальная клавиша", "Кликни и нажми любую (Esc — отмена, Backspace — выкл)", self.key_cap))
         c1l.addWidget(_divider())
 
@@ -1024,7 +1359,7 @@ class VoiceMemoApp(QWidget):
         l1.addStretch(1)
         self.set_stack.addWidget(t1)
 
-        # Tab 2: Paste & Template
+        # Tab 3: Paste & Template
         t2, l2 = self._make_tab("Вставка и шаблон")
         c2 = QFrame()
         c2.setObjectName("deckCard")
@@ -1034,8 +1369,8 @@ class VoiceMemoApp(QWidget):
         self.sw_copy = ToggleSwitch(True)
         self.sw_paste = ToggleSwitch(True)
         self.sw_enter = ToggleSwitch(False)
-        c2l.addLayout(_setting_row("Авто-копировать в буфер", "Сразу после остановки записи", self.sw_copy))
-        c2l.addLayout(_setting_row("Авто-вставка (Ctrl+V)", "Вставляет текст туда, где стоит курсор", self.sw_paste))
+        c2l.addLayout(_setting_row("Авто-копировать в буфер", "Для аудио и видео сразу после остановки", self.sw_copy))
+        c2l.addLayout(_setting_row("Авто-вставка (Ctrl+V)", "Для аудио и видео туда, где стоит курсор", self.sw_paste))
         c2l.addLayout(_setting_row("Нажимать Enter после вставки", "Отправляет сообщение сразу (осторожнее в чатах)", self.sw_enter))
         l2.addWidget(c2)
 
@@ -1044,7 +1379,7 @@ class VoiceMemoApp(QWidget):
         c2bl = QVBoxLayout(c2b)
         c2bl.setContentsMargins(13, 11, 13, 11)
         c2bl.setSpacing(8)
-        tl_h = QLabel("Шаблон текста ({path} — путь к аудиофайлу)")
+        tl_h = QLabel("Шаблон для ГС ({path} — путь к аудио · для видео — в «Запись экрана»)")
         tl_h.setObjectName("setRowTitle")
         c2bl.addWidget(tl_h)
         self.inp_tpl = QLineEdit()
@@ -1070,26 +1405,61 @@ class VoiceMemoApp(QWidget):
         l2.addStretch(1)
         self.set_stack.addWidget(t2)
 
-        # Tab 3: Floating pill
-        t3, l3 = self._make_tab("Плавающая кнопка")
+        # Tab 4: Floating pill (Liquid Glass Bubble Dynamic Island)
+        t3, l3 = self._make_tab("Стеклянный островок")
         c3 = QFrame()
         c3.setObjectName("deckCard")
         c3l = QVBoxLayout(c3)
         c3l.setContentsMargins(13, 12, 13, 12)
-        c3l.setSpacing(12)
+        c3l.setSpacing(11)
         self.sw_pill = ToggleSwitch(True)
-        c3l.addLayout(_setting_row("Показывать поверх окон", "Не ворует фокус у Antigravity, можно таскать мышкой", self.sw_pill))
+        c3l.addLayout(_setting_row("Показывать поверх окон", "Прозрачный пузырёк с размытием обоев и переливом", self.sw_pill))
         c3l.addWidget(_divider())
-        btn_reset_pill = QPushButton("Вернуть в правый нижний угол")
+
+        beh_wrap = QWidget()
+        beh_wrap.setObjectName("transparentWrap")
+        bhl = QHBoxLayout(beh_wrap)
+        bhl.setContentsMargins(0, 0, 0, 0)
+        bhl.setSpacing(4)
+        self.pill_beh_btns: dict[str, QPushButton] = {}
+        for k, txt in (("on_record", "При записи"), ("notch", "Чёлка"), ("always", "Всегда")):
+            b = QPushButton(txt)
+            b.setObjectName("segBtn")
+            b.setStyleSheet("padding: 4px 8px; font-size: 10.5px;")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, key=k: self._pick_pill_behavior(key))
+            self.pill_beh_btns[k] = b
+            bhl.addWidget(b)
+        c3l.addLayout(_setting_row("Поведение в покое", "В покое экран чистый, выезжает только на REC", beh_wrap))
+        c3l.addWidget(_divider())
+
+        pos_wrap = QWidget()
+        pos_wrap.setObjectName("transparentWrap")
+        psl = QHBoxLayout(pos_wrap)
+        psl.setContentsMargins(0, 0, 0, 0)
+        psl.setSpacing(4)
+        self.pill_pos_btns: dict[str, QPushButton] = {}
+        for k, txt in (("top_center", "Сверху по центру"), ("bottom_right", "Снизу справа")):
+            b = QPushButton(txt)
+            b.setObjectName("segBtn")
+            b.setStyleSheet("padding: 4px 8px; font-size: 10.5px;")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, key=k: self._pick_pill_position(key))
+            self.pill_pos_btns[k] = b
+            psl.addWidget(b)
+        c3l.addLayout(_setting_row("Позиция островка", "Можно перетащить мышкой в любое место", pos_wrap))
+        c3l.addWidget(_divider())
+
+        btn_reset_pill = QPushButton("Сбросить на верх по центру")
         btn_reset_pill.setObjectName("ghostBtn")
         btn_reset_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_reset_pill.clicked.connect(self._reset_pill_pos)
-        c3l.addLayout(_setting_row("Позиция капсулы", "Если вдруг утащил на другой монитор", btn_reset_pill))
+        c3l.addLayout(_setting_row("Сброс позиции", "Если вдруг утащил на другой монитор", btn_reset_pill))
         l3.addWidget(c3)
         l3.addStretch(1)
         self.set_stack.addWidget(t3)
 
-        # Tab 4: Folder & Cleanup
+        # Tab 5: Folder & Cleanup
         t4, l4 = self._make_tab("Папка и очистка")
         c4 = QFrame()
         c4.setObjectName("deckCard")
@@ -1133,12 +1503,12 @@ class VoiceMemoApp(QWidget):
             b.clicked.connect(lambda _=False, d=days: self._pick_clean_days(d))
             self.clean_btns[days] = b
             cll.addWidget(b)
-        c4bl.addLayout(_setting_row("Автоочистка при запуске", "Удаляет аудио старше выбранного срока", cl_wrap))
+        c4bl.addLayout(_setting_row("Автоочистка при запуске", "Удаляет аудио и видео старше выбранного срока", cl_wrap))
         l4.addWidget(c4b)
         l4.addStretch(1)
         self.set_stack.addWidget(t4)
 
-        # Tab 5: System
+        # Tab 6: System
         t5, l5 = self._make_tab("Система")
         c5 = QFrame()
         c5.setObjectName("deckCard")
@@ -1232,10 +1602,14 @@ class VoiceMemoApp(QWidget):
     def _build_pill(self) -> None:
         self.pill = FloatingPill()
         self.pill.record_clicked.connect(lambda: self.toggle_recording(external=True))
+        self.pill.video_clicked.connect(lambda: self.toggle_video_recording(external=True))
+        self.pill.region_clicked.connect(lambda: self.start_region_selection(external=True))
         self.pill.pause_clicked.connect(self.toggle_pause)
         self.pill.cancel_clicked.connect(self.cancel_recording)
         self.pill.expand_clicked.connect(self._toggle_main_window)
-        self.pill.position_changed.connect(lambda x, y: self.store.update(pill_pos=[x, y]))
+        self.pill.position_changed.connect(
+            lambda x, y: self.store.update(pill_pos=[x, y], pill_position="custom")
+        )
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(make_app_icon("idle"), self)
@@ -1246,9 +1620,16 @@ class VoiceMemoApp(QWidget):
             "QMenu::item { padding:6px 14px; border-radius:5px; }"
             "QMenu::item:selected { background:#FF5A36; }"
         )
-        self.act_rec = QAction("Начать запись", self)
+        self.act_rec = QAction("Начать запись ГС", self)
         self.act_rec.triggered.connect(lambda: self.toggle_recording(external=True))
         menu.addAction(self.act_rec)
+        self.act_vrec = QAction("Записать экран", self)
+        self.act_vrec.triggered.connect(lambda: self.toggle_video_recording(external=True))
+        menu.addAction(self.act_vrec)
+        act_reg = QAction("Выделить область экрана…", self)
+        act_reg.triggered.connect(lambda: self.start_region_selection(external=True))
+        menu.addAction(act_reg)
+        menu.addSeparator()
         act_open = QAction("Открыть Studio Deck", self)
         act_open.triggered.connect(self._show_main_window)
         menu.addAction(act_open)
@@ -1260,6 +1641,9 @@ class VoiceMemoApp(QWidget):
         act_dir = QAction("Открыть VoiceInbox", self)
         act_dir.triggered.connect(self._open_folder)
         menu.addAction(act_dir)
+        act_vdir = QAction("Открыть папку Video", self)
+        act_vdir.triggered.connect(self._open_video_folder)
+        menu.addAction(act_vdir)
         menu.addSeparator()
         act_quit = QAction("Выход", self)
         act_quit.triggered.connect(self.quit_app)
@@ -1270,9 +1654,82 @@ class VoiceMemoApp(QWidget):
 
     def _setup_hotkeys(self) -> None:
         self.hotkeys = GlobalHotkeyManager(QApplication.instance())
-        self.hotkeys.triggered.connect(self._on_global_hotkey)
-        ok, err = self.hotkeys.register(str(self.store.get("hotkey", "Pause")))
-        self._update_hk_status(ok, err)
+        self.hotkeys.slot_triggered.connect(self._on_global_hotkey_slot)
+        self._register_all_hotkeys()
+
+    def _register_all_hotkeys(self) -> tuple[bool, bool, bool]:
+        self._capture_suspended_hotkeys = False
+        self.hotkeys.unregister_all()
+        ok_a, err_a = self.hotkeys.register_slot("audio", str(self.store.get("hotkey", "Pause")))
+        ok_v, err_v = self.hotkeys.register_slot("video", str(self.store.get("video_hotkey", "F10")))
+        ok_r, err_r = self.hotkeys.register_slot("region", str(self.store.get("video_region_hotkey", "Shift+F10")))
+        self._update_hk_status(ok_a, err_a)
+        self._update_vhk_status(ok_v, err_v, ok_r, err_r)
+        return ok_a, ok_v, ok_r
+
+    def _suspend_hotkeys_for_capture(self) -> None:
+        if not self._capture_suspended_hotkeys:
+            self._capture_suspended_hotkeys = True
+            self.hotkeys.unregister_all()
+
+    def _resume_hotkeys_after_capture(self) -> None:
+        if self._capture_suspended_hotkeys:
+            self._capture_suspended_hotkeys = False
+            self._register_all_hotkeys()
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj in (getattr(self, "key_cap", None), getattr(self, "vkey_cap", None), getattr(self, "rkey_cap", None)):
+            if event.type() == QEvent.Type.FocusOut and self._capture_suspended_hotkeys:
+                QTimer.singleShot(40, self._maybe_resume_hotkeys)
+            elif event.type() == QEvent.Type.KeyPress and event.key() == int(Qt.Key.Key_Escape):
+                if self._capture_suspended_hotkeys:
+                    QTimer.singleShot(40, self._maybe_resume_hotkeys)
+        return super().eventFilter(obj, event)
+
+    def _maybe_resume_hotkeys(self) -> None:
+        if not self._quitting and not self._is_capturing_any_key():
+            self._resume_hotkeys_after_capture()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if (
+            self.main_stack.currentIndex() == 1
+            and event.key() == int(Qt.Key.Key_Escape)
+            and not self._is_capturing_any_key()
+        ):
+            if isinstance(self.focusWidget(), QLineEdit):
+                self.focusWidget().clearFocus()
+            else:
+                self._toggle_settings()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _probe_caps_worker(self) -> None:
+        try:
+            caps = detect_capabilities()
+            if not self._quitting:
+                self.caps_ready.emit(caps)
+        except Exception:
+            pass
+
+    def _on_caps_ready(self, caps: dict[str, Any]) -> None:
+        if self._quitting:
+            return
+        self._media_caps = caps
+        self._refresh_caps_label()
+
+    def _refresh_caps_label(self) -> None:
+        caps = self._media_caps
+        if not caps:
+            return
+        if not caps.get("ffmpeg"):
+            self.vcaps_lbl.setText("⚠ ffmpeg не найден — установи winget install Gyan.FFmpeg")
+            self.vcaps_lbl.setStyleSheet("color: #EF4444;")
+            return
+        bks = ", ".join(caps.get("backends") or []) or "нет"
+        encs = ", ".join(caps.get("encoders") or []) or "нет"
+        self.vcaps_lbl.setText(f"Найдено · захват: {bks} · кодек: {encs}")
+        self.vcaps_lbl.setStyleSheet("color: #22C55E;")
 
     def _setup_wake_listener(self) -> None:
         self.wake = WakeListener()
@@ -1286,8 +1743,10 @@ class VoiceMemoApp(QWidget):
     def _ensure_timer(self) -> None:
         need = (
             self.recorder.state in ("recording", "paused", "saving")
+            or self.video_recorder.state in ("recording", "paused", "saving")
             or bool(self.player.playing_file)
             or self.mic_monitor.active
+            or self._flash_active
         )
         if need and not self._ui_timer.isActive():
             self._ui_timer.start()
@@ -1302,22 +1761,24 @@ class VoiceMemoApp(QWidget):
 
     def _position_pill(self) -> None:
         saved = self.store.get("pill_pos")
+        custom_pos: tuple[int, int] | None = None
         if isinstance(saved, (list, tuple)) and len(saved) == 2:
-            x, y = int(saved[0]), int(saved[1])
-            for scr in QApplication.screens():
-                if scr.availableGeometry().contains(QPoint(x + 20, y + 20)):
-                    self.pill.move(x, y)
-                    return
-        scr = QApplication.primaryScreen()
-        if scr:
-            geo = scr.availableGeometry()
-            self.pill.move(geo.right() - self.pill.width() - 28, geo.bottom() - self.pill.height() - 56)
+            custom_pos = (int(saved[0]), int(saved[1]))
+        prof = str(self.store.get("video_profile", "ai_ui"))
+        vtag = "720p" if prof in ("ai_fast", "ai_game") else "1080p"
+        self.pill.configure(
+            behavior=str(self.store.get("pill_behavior", "on_record")),
+            position_mode=str(self.store.get("pill_position", "top_center")),
+            custom_pos=custom_pos,
+            video_tag=vtag,
+        )
 
     def _reset_pill_pos(self) -> None:
-        self.store.update(pill_pos=None)
+        self._draft_pill_position = "top_center"
+        self._pick_pill_position("top_center")
+        self.store.update(pill_pos=None, pill_position="top_center")
         self._position_pill()
         if self.store.get("show_pill", True):
-            self.pill.show()
             self._flash_pill("Позиция сброшена", ok=True)
 
     # Window dragging
@@ -1337,143 +1798,388 @@ class VoiceMemoApp(QWidget):
     def _show_error(self, msg: str) -> None:
         if msg:
             self.error_lbl.setText(msg)
-            self.error_lbl.show()
+            self.error_lbl.setToolTip(msg)
+            self.error_bar.show()
         else:
-            self.error_lbl.hide()
+            self.error_lbl.setText("")
+            self.error_bar.hide()
 
-    def _flash_pill(self, text: str, ok: bool = True) -> None:
+    def _flash_pill(self, text: str, ok: bool = True, record_mode: str = "audio") -> None:
         self._flash_active = True
-        self.pill.set_visual_state("flash", flash_text=text, flash_ok=ok)
+        enabled = bool(self.store.get("show_pill", True))
+        self.pill.set_visual_state(
+            "flash",
+            phase=self._phase,
+            flash_text=text,
+            flash_ok=ok,
+            record_mode=record_mode,
+            enabled=enabled,
+        )
         self._flash_timer.start(2400)
+        self._ensure_timer()
 
     def _clear_flash(self) -> None:
         self._flash_active = False
         self._sync_ui()
+        self._ensure_timer()
 
-    def _on_global_hotkey(self) -> None:
-        # Ignore while user is capturing a new hotkey inside Settings
-        if self.main_stack.currentIndex() == 1 and getattr(self.key_cap, "_capturing", False):
+    def _is_capturing_any_key(self) -> bool:
+        if self.main_stack.currentIndex() != 1:
+            return False
+        return bool(
+            getattr(self.key_cap, "_capturing", False)
+            or getattr(self.vkey_cap, "_capturing", False)
+            or getattr(self.rkey_cap, "_capturing", False)
+        )
+
+    def _on_global_hotkey_slot(self, slot: str) -> None:
+        if self._quitting or self._is_capturing_any_key():
+            return
+        if self._region_overlay.isVisible() or self._pending_region_start:
+            if slot == "region" and self._region_overlay.isVisible():
+                self._region_overlay.close()
+            return
+        if slot == "video":
+            self.toggle_video_recording(external=True)
+            return
+        if slot == "region":
+            if self.video_recorder.state in ("recording", "paused"):
+                self.toggle_video_recording(external=True)
+            else:
+                self.start_region_selection(external=True)
+            return
+        # audio slot
+        if self.video_recorder.state != "idle":
+            if self.store.get("show_pill", True):
+                self._flash_pill("Идёт видеозапись", ok=False, record_mode="video")
             return
         mode = str(self.store.get("hotkey_mode", "toggle"))
         if mode == "hold":
-            if self.recorder.state == "idle":
+            if self.recorder.state == "idle" and not self._busy_op:
                 self.toggle_recording(external=True)
                 self._ptt_timer.start()
         else:
             self.toggle_recording(external=True)
 
     def _check_ptt_release(self) -> None:
-        if self.recorder.state not in ("recording", "paused"):
+        if self._quitting or self.recorder.state not in ("recording", "paused"):
+            if not self._busy_op:
+                self._ptt_timer.stop()
+            return
+        spec = self.hotkeys.get_slot_spec("audio")
+        parsed = parse_hotkey(spec)
+        if not parsed:
             self._ptt_timer.stop()
             return
-        vk = self.hotkeys.current_vk
-        if vk and not is_vk_down(vk):
+        mods, vk = parsed
+        still_held = is_vk_down(vk)
+        if still_held:
+            if (mods & 0x0002) and not is_vk_down(0x11):  # Ctrl
+                still_held = False
+            if (mods & 0x0001) and not is_vk_down(0x12):  # Alt
+                still_held = False
+            if (mods & 0x0004) and not is_vk_down(0x10):  # Shift
+                still_held = False
+        if not still_held:
             self._ptt_timer.stop()
             self.toggle_recording(external=True)
 
-    def _on_space_shortcut(self) -> None:
-        if self.main_stack.currentIndex() == 0 and not isinstance(self.focusWidget(), QLineEdit):
+    def _on_main_action_click(self) -> None:
+        if self.video_recorder.state in ("recording", "paused"):
+            self.toggle_video_recording(external=False)
+        else:
             self.toggle_recording(external=False)
+
+    def _on_space_shortcut(self) -> None:
+        if self.main_stack.currentIndex() == 0:
+            fw = self.focusWidget()
+            if isinstance(fw, (QLineEdit, QAbstractButton, QComboBox)):
+                return
+            if self.video_recorder.state in ("recording", "paused"):
+                self.toggle_video_recording(external=False)
+            else:
+                self.toggle_recording(external=False)
 
     def _on_pause_shortcut(self) -> None:
         if self.main_stack.currentIndex() == 0 and not isinstance(self.focusWidget(), QLineEdit):
-            if self.recorder.state in ("recording", "paused"):
+            if self.recorder.state in ("recording", "paused") or self.video_recorder.state in ("recording", "paused"):
                 self.toggle_pause()
 
     def _on_esc_shortcut(self) -> None:
+        fw = self.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.clearFocus()
+            return
         if self.main_stack.currentIndex() == 1:
-            if not getattr(self.key_cap, "_capturing", False):
+            if not self._is_capturing_any_key():
                 self._toggle_settings()
-        elif self.recorder.state in ("recording", "paused"):
+        elif self.recorder.state in ("recording", "paused") or self.video_recorder.state in ("recording", "paused"):
             self.cancel_recording()
+
+    def _on_op_finished(self, op: str, kind: str, err: str, external: bool) -> None:
+        self._busy_op = False
+        if self._quitting:
+            return
+        if op == "start":
+            if err:
+                self._show_error(err)
+                if self.store.get("show_pill", True):
+                    self._flash_pill(
+                        "Ошибка видео" if kind == "video" else "Ошибка микрофона",
+                        ok=False,
+                        record_mode=kind,
+                    )
+            else:
+                self._flash_active = False
+                self._flash_timer.stop()
+                if kind == "video":
+                    warn = self.video_recorder.status().get("warning", "")
+                    if warn:
+                        self._show_error(warn)
+            self._sync_ui()
+            self._ensure_timer()
+            return
+        if op == "pause":
+            if err:
+                self._show_error(err)
+            self._sync_ui()
+            self._ensure_timer()
 
     def toggle_recording(self, external: bool = False) -> None:
         st = self.recorder.state
-        if st == "saving":
+        if self._busy_op or st == "saving" or self.video_recorder.state != "idle":
+            if self.video_recorder.state != "idle":
+                self._show_error("Сначала останови запись экрана")
+                if self.store.get("show_pill", True):
+                    self._flash_pill("Идёт видеозапись", ok=False, record_mode="video")
             return
         self._show_error("")
         if st == "idle":
             self.mic_monitor.stop()
+            self.player.stop()
             self._last_trigger_external = external
-            try:
-                if self.store.get("beep", True):
-                    play_tone("start")
-                    time.sleep(0.055)
-                self.recorder.start()
-                self._flash_active = False
-                self._flash_timer.stop()
-                self.player.stop()
-                self._ensure_timer()
-                self._sync_ui()
-            except Exception as exc:
-                self._show_error(str(exc))
-                if self.store.get("show_pill", True):
-                    self._flash_pill("Ошибка микрофона", ok=False)
+            self._busy_op = True
+            delay_ms = 55 if self.store.get("beep", True) else 0
+            if delay_ms:
+                play_tone("start")
+
+            def _do_start() -> None:
+                if self._quitting:
+                    self._busy_op = False
+                    return
+
+                def _worker() -> None:
+                    try:
+                        self.recorder.start()
+                        self.op_finished.emit("start", "audio", "", external)
+                    except Exception as exc:
+                        self.op_finished.emit("start", "audio", str(exc), external)
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            if delay_ms:
+                QTimer.singleShot(delay_ms, _do_start)
+            else:
+                _do_start()
             return
 
         if self.store.get("beep", True):
             play_tone("stop")
         ext_flag = self._last_trigger_external or external
-        try:
-            pending = self.recorder.begin_stop()
-        except Exception as exc:
-            self._show_error(str(exc))
-            self._sync_ui()
-            self._ensure_timer()
-            return
+        self._busy_op = True
         self._sync_ui()
 
         def _worker() -> None:
             try:
+                pending = self.recorder.begin_stop()
+                self._busy_op = False
                 rec = self.recorder.finish_stop(pending)
-                self.save_finished.emit(rec, "", ext_flag)
+                self.save_finished.emit(rec, "", ext_flag, "audio")
             except Exception as exc:
-                self.save_finished.emit(None, str(exc), ext_flag)
+                self._busy_op = False
+                self.save_finished.emit(None, str(exc), ext_flag, "audio")
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def toggle_video_recording(self, external: bool = False) -> None:
+        vst = self.video_recorder.state
+        if self._busy_op or vst == "saving" or self._pending_region_start:
+            return
+        if self.recorder.state != "idle":
+            self._show_error("Сначала останови запись ГС")
+            if self.store.get("show_pill", True):
+                self._flash_pill("Идёт запись ГС", ok=False)
+            return
+        self._show_error("")
+        if vst == "idle":
+            if not FFMPEG_PATH:
+                self._show_error("ffmpeg не найден — установи winget install Gyan.FFmpeg")
+                if self.store.get("show_pill", True):
+                    self._flash_pill("Нужен ffmpeg", ok=False, record_mode="video")
+                return
+            if str(self.store.get("video_source", "cursor")) == "region":
+                self.start_region_selection(external=external)
+                return
+            self._video_prev_hwnd = 0
+            self._start_video_now(region=None, external=external)
+            return
+
+        if self.store.get("beep", True):
+            play_tone("stop")
+        ext_flag = self._last_video_trigger_external or external
+        self._busy_op = True
+        self._sync_ui()
+
+        def _worker() -> None:
+            try:
+                pending = self.video_recorder.begin_stop()
+                self._busy_op = False
+                rec = self.video_recorder.finish_stop(pending)
+                self.save_finished.emit(rec, "", ext_flag, "video")
+            except Exception as exc:
+                self._busy_op = False
+                self.save_finished.emit(None, str(exc), ext_flag, "video")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def start_region_selection(self, external: bool = False) -> None:
+        if self._region_overlay.isVisible() or self._pending_region_start or self._busy_op:
+            return
+        if self.recorder.state != "idle" or self.video_recorder.state != "idle":
+            self._show_error("Сначала останови текущую запись")
+            if self.store.get("show_pill", True):
+                self._flash_pill("Идёт запись", ok=False)
+            return
+        if not FFMPEG_PATH:
+            self._show_error("ffmpeg не найден — установи winget install Gyan.FFmpeg")
+            if self.store.get("show_pill", True):
+                self._flash_pill("Нужен ffmpeg", ok=False, record_mode="video")
+            return
+        self._pending_region_external = external
+        self._region_overlay.start_selection()
+
+    def _on_region_selected(self, x: int, y: int, w: int, h: int) -> None:
+        if self._quitting:
+            return
+        ext = self._pending_region_external
+        self._video_prev_hwnd = self._region_overlay.prev_hwnd if ext else 0
+        self._pending_region_start = True
+        # Wait 120ms so the translucent overlay is completely gone before frame 0 is grabbed.
+        QTimer.singleShot(120, lambda: self._finish_region_start((x, y, w, h), ext))
+
+    def _finish_region_start(self, region: tuple[int, int, int, int], external: bool) -> None:
+        self._pending_region_start = False
+        if self._quitting:
+            return
+        if external and self._video_prev_hwnd:
+            restore_foreground_window(self._video_prev_hwnd)
+        self._start_video_now(region=region, external=external)
+
+    def _on_region_cancelled(self) -> None:
+        self._pending_region_start = False
+        self._video_prev_hwnd = 0
+
+    def _start_video_now(self, region: tuple[int, int, int, int] | None, external: bool) -> None:
+        if self._quitting or self._busy_op or self.recorder.state != "idle" or self.video_recorder.state != "idle":
+            return
+        self.mic_monitor.stop()
+        self.player.stop()
+        self._last_video_trigger_external = external
+        self._busy_op = True
+        delay_ms = 55 if self.store.get("beep", True) else 0
+        if delay_ms:
+            play_tone("start")
+
+        def _do_start() -> None:
+            if self._quitting:
+                self._busy_op = False
+                return
+
+            def _worker() -> None:
+                try:
+                    self.video_recorder.start(region=region)
+                    self.op_finished.emit("start", "video", "", external)
+                except Exception as exc:
+                    self.op_finished.emit("start", "video", str(exc), external)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        if delay_ms:
+            QTimer.singleShot(delay_ms, _do_start)
+        else:
+            _do_start()
+
     def _schedule_paste(self, press_enter: bool, attempt: int = 0) -> None:
-        if modifiers_down() and attempt < 8:
-            QTimer.singleShot(60, lambda: self._schedule_paste(press_enter, attempt + 1))
+        if self._quitting:
+            return
+        if modifiers_down():
+            if attempt < 34:  # up to ~2.04s wait for Shift/Alt/Ctrl release
+                QTimer.singleShot(60, lambda: self._schedule_paste(press_enter, attempt + 1))
+                return
+            if self.store.get("show_pill", True):
+                self._flash_pill("В буфере — Ctrl+V", ok=True)
             return
         send_ctrl_v(press_enter=press_enter)
 
-    def _on_save_finished(self, rec: dict[str, Any] | None, err: str, external: bool) -> None:
+    def _on_save_finished(self, rec: dict[str, Any] | None, err: str, external: bool, kind: str) -> None:
+        self._busy_op = False
+        if self._quitting:
+            return
         if err or not rec:
             self._show_error(err or "Не удалось сохранить запись")
             if self.store.get("show_pill", True):
-                self._flash_pill("Слишком коротко", ok=False)
+                self._flash_pill("Ошибка сохранения" if kind == "video" else "Слишком коротко", ok=False, record_mode=kind)
             self._sync_ui()
             self._ensure_timer()
             return
 
         pasted = False
         copied = False
+        self._selected = rec
         if self.store.get("auto_copy", True):
             self._copy_record(rec, silent=True)
             copied = True
             if external and self.store.get("auto_paste", True):
+                if kind == "video" and self._video_prev_hwnd:
+                    cur_fg = get_foreground_window()
+                    if cur_fg != self._video_prev_hwnd:
+                        restore_foreground_window(self._video_prev_hwnd)
                 self._schedule_paste(bool(self.store.get("auto_enter", False)))
                 pasted = True
+        self._video_prev_hwnd = 0
 
-        self._selected = rec
         self.refresh_recordings()
         if self.store.get("show_pill", True):
             if pasted:
-                self._flash_pill(f"✓ {rec['duration_label']} · вставлено", ok=True)
+                self._flash_pill(f"✓ {rec['duration_label']} · вставлено", ok=True, record_mode=kind)
             elif copied:
-                self._flash_pill(f"✓ {rec['duration_label']} · в буфере", ok=True)
+                self._flash_pill(f"✓ {rec['duration_label']} · в буфере", ok=True, record_mode=kind)
             else:
-                self._flash_pill(f"✓ {rec['duration_label']} · сохранено", ok=True)
+                self._flash_pill(f"✓ {rec['duration_label']} · сохранено", ok=True, record_mode=kind)
         self._sync_ui()
         self._ensure_timer()
 
     def toggle_pause(self) -> None:
+        if self._busy_op:
+            return
         if self.recorder.state in ("recording", "paused"):
             self.recorder.pause_toggle()
             self._sync_ui()
+        elif self.video_recorder.state in ("recording", "paused"):
+            self._busy_op = True
+
+            def _worker() -> None:
+                try:
+                    self.video_recorder.pause_toggle()
+                    self.op_finished.emit("pause", "video", "", False)
+                except Exception as exc:
+                    self.op_finished.emit("pause", "video", str(exc), False)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
     def cancel_recording(self) -> None:
+        if self._busy_op:
+            return
         if self.recorder.state in ("recording", "paused"):
             self._ptt_timer.stop()
             if self.store.get("beep", True):
@@ -1483,31 +2189,70 @@ class VoiceMemoApp(QWidget):
                 self._flash_pill("Отменено", ok=False)
             self._sync_ui()
             self._ensure_timer()
+        elif self.video_recorder.state in ("recording", "paused"):
+            if self.store.get("beep", True):
+                play_tone("cancel")
+            self.video_recorder.cancel()
+            self._video_prev_hwnd = 0
+            if self.store.get("show_pill", True):
+                self._flash_pill("Отменено", ok=False, record_mode="video")
+            self._sync_ui()
+            self._ensure_timer()
 
     def _tick(self) -> None:
         self._phase += 0.04
-        st = self.recorder.status()
-        if st["error"]:
-            self._show_error(st["error"])
+        ast = self.recorder.status()
+        vst = self.video_recorder.status()
+        if ast["error"]:
+            self._show_error(ast["error"])
+        elif vst["error"]:
+            self._show_error(vst["error"])
 
-        if st["state"] in ("recording", "paused", "saving"):
-            self.live_wave.set_data(st["levels"], st["state"])
-            self.vu_meter.set_level(st["level"])
-            self.timer_lbl.setText(format_timer(st["elapsed_sec"]))
-            if st["peak_db"] > -90:
-                self.peak_lbl.setText(f"ПИК {st['peak_db']:.1f} dBFS")
-                if st["peak_db"] > -1.0:
-                    self.peak_hint.setText("Перегруз!")
-                    self.peak_hint.setStyleSheet("color: #EF4444;")
-                elif st["peak_db"] < -36.0:
-                    self.peak_hint.setText("Тиховато")
-                    self.peak_hint.setStyleSheet("color: #F59E0B;")
-                else:
-                    self.peak_hint.setText("Уровень отличный")
-                    self.peak_hint.setStyleSheet("color: #22C55E;")
+        active_st = vst if vst["state"] in ("recording", "paused", "saving") else ast
+        active_mode = "video" if vst["state"] in ("recording", "paused", "saving") else "audio"
+
+        if self._flash_active and active_st["state"] == "idle":
+            self.pill.set_visual_state(
+                "flash",
+                phase=self._phase,
+                flash_text=self.pill.flash_text,
+                flash_ok=self.pill.flash_ok,
+                record_mode=self.pill.record_mode,
+                enabled=bool(self.store.get("show_pill", True)),
+            )
+
+        if active_st["state"] in ("recording", "paused", "saving"):
+            self.live_wave.set_data(active_st["levels"], active_st["state"], record_mode=active_mode)
+            self.timer_lbl.setText(format_timer(active_st["elapsed_sec"]))
+            if active_st["state"] == "saving":
+                self.vu_meter.set_level(0.0)
+                self.peak_hint.setText("Финализация файла…")
+                self.peak_hint.setStyleSheet("color: #4ADE80;")
+            else:
+                self.vu_meter.set_level(active_st["level"])
+                if active_mode == "video" and not active_st.get("record_mic", True):
+                    self.peak_lbl.setText(active_st.get("resolution", "ЭКРАН"))
+                    self.peak_hint.setText(f"{active_st.get('encoder', '')} · без звука")
+                    self.peak_hint.setStyleSheet("color: #38BDF8;")
+                elif active_st["peak_db"] > -90:
+                    self.peak_lbl.setText(f"ПИК {active_st['peak_db']:.1f} dBFS")
+                    if active_st["peak_db"] > -1.0:
+                        self.peak_hint.setText("Перегруз!")
+                        self.peak_hint.setStyleSheet("color: #EF4444;")
+                    elif active_st["peak_db"] < -36.0:
+                        self.peak_hint.setText("Тиховато")
+                        self.peak_hint.setStyleSheet("color: #F59E0B;")
+                    else:
+                        self.peak_hint.setText("Уровень отличный")
+                        self.peak_hint.setStyleSheet("color: #22C55E;")
             if not self._flash_active:
                 self.pill.set_visual_state(
-                    st["state"], elapsed_sec=st["elapsed_sec"], levels=st["levels"][-10:], phase=self._phase
+                    active_st["state"],
+                    elapsed_sec=active_st["elapsed_sec"],
+                    levels=active_st["levels"][-12:],
+                    phase=self._phase,
+                    record_mode=active_mode,
+                    enabled=bool(self.store.get("show_pill", True)),
                 )
 
         # Settings live mic test
@@ -1524,17 +2269,18 @@ class VoiceMemoApp(QWidget):
                 self.test_db.setText(f"{db:.0f} dB · OK")
                 self.test_db.setStyleSheet("color: #22C55E;")
 
-        # Playback scrub update
-        playing_path, cur, tot, ratio = self.player.progress()
-        if self._selected and playing_path == self._selected["path"] and tot > 0:
-            self.seek_wave.set_ratio(ratio)
-            self.ed_time.setText(f"{format_duration(cur)} / {format_duration(tot)}")
-            self.btn_ed_play.setIcon(make_line_icon("stop", "#FFFFFF", 13))
-        elif self._selected:
-            self.btn_ed_play.setIcon(make_line_icon("play", "#FFFFFF", 14))
-            if not playing_path:
-                self.seek_wave.set_ratio(0.0)
-                self.ed_time.setText(self._selected["duration_label"])
+        # Playback scrub update (audio only)
+        if self._selected and self._selected.get("kind") != "video":
+            playing_path, cur, tot, ratio = self.player.progress()
+            if playing_path == self._selected["path"] and tot > 0:
+                self.seek_wave.set_ratio(ratio)
+                self.ed_time.setText(f"{format_duration(cur)} / {format_duration(tot)}")
+                self.btn_ed_play.setIcon(make_line_icon("stop", "#FFFFFF", 13))
+            else:
+                self.btn_ed_play.setIcon(make_line_icon("play", "#FFFFFF", 14))
+                if not playing_path:
+                    self.seek_wave.set_ratio(0.0)
+                    self.ed_time.setText(self._selected["duration_label"])
         self._ensure_timer()
 
     def _active_device_short(self) -> str:
@@ -1558,38 +2304,79 @@ class VoiceMemoApp(QWidget):
         return name[:22]
 
     def _sync_ui(self) -> None:
-        st = self.recorder.status()
+        ast = self.recorder.status()
+        vst = self.video_recorder.status()
+        is_video = vst["state"] in ("recording", "paused", "saving")
+        st = vst if is_video else ast
         rs = st["state"]
         is_active = rs in ("recording", "paused")
-        fmt = "OPUS" if self.store.get("format") == "ogg" else str(self.store.get("format", "wav")).upper()
-        self.top_meta.setText(f"{self._active_device_short()} · 48 kHz · {fmt}")
+        mode_str = "video" if is_video else "audio"
 
-        badge_text = {
-            "idle": "● ГОТОВО",
-            "recording": "● REC · LIVE",
-            "paused": "● ПАУЗА",
-            "saving": "● СОХРАНЯЮ",
-        }
-        self.status_badge.setText(badge_text.get(rs, "● ГОТОВО"))
-        self.status_badge.setProperty("mode", rs)
+        fmt = "OPUS" if self.store.get("format") == "ogg" else str(self.store.get("format", "wav")).upper()
+        if is_video:
+            enc_short = vst.get("encoder", "").replace("h264_", "").upper()
+            res = vst.get("resolution", "ЭКРАН")
+            self.top_meta.setText(f"{res} · {vst.get('fps', '')} fps · {enc_short}")
+        else:
+            self.top_meta.setText(f"{self._active_device_short()} · 48 kHz · {fmt}")
+
+        self.brand_dot.setProperty("mode", "video" if is_video else "audio")
+        self.brand_dot.style().unpolish(self.brand_dot)
+        self.brand_dot.style().polish(self.brand_dot)
+
+        if is_video:
+            badge_mode = "video_recording" if rs == "recording" else ("video_paused" if rs == "paused" else "saving")
+            badge_txt = {
+                "recording": f"● REC · {vst.get('resolution', 'ЭКРАН')}",
+                "paused": "● ПАУЗА · ВИДЕО",
+                "saving": "● СОХРАНЯЮ MP4",
+            }.get(rs, "● ГОТОВО")
+        else:
+            badge_mode = rs
+            badge_txt = {
+                "idle": "● ГОТОВО",
+                "recording": "● REC · LIVE",
+                "paused": "● ПАУЗА",
+                "saving": "● СОХРАНЯЮ",
+            }.get(rs, "● ГОТОВО")
+
+        self.status_badge.setText(badge_txt)
+        self.status_badge.setProperty("mode", badge_mode)
         self.status_badge.style().unpolish(self.status_badge)
         self.status_badge.style().polish(self.status_badge)
 
         if rs == "idle":
-            self.btn_main_rec.setText("Начать запись")
+            self.btn_main_rec.setObjectName("primaryBtn")
+            self.btn_main_rec.setText("Запись ГС")
             self.btn_main_rec.setIcon(make_line_icon("rec_dot", "#FFFFFF", 13))
             self.btn_main_rec.setEnabled(True)
+            self.btn_video_rec.show()
+            self.btn_video_rec.setEnabled(True)
+            self.btn_region_rec.show()
+            self.btn_region_rec.setEnabled(True)
             self.peak_lbl.setText("ПИК —")
             self.peak_hint.setText("WASAPI · сырой звук")
             self.peak_hint.setStyleSheet("color: #7D8596;")
             self.vu_meter.set_level(0.0)
         elif rs == "saving":
-            self.btn_main_rec.setText("Сохраняю…")
+            self.btn_main_rec.setObjectName("videoBtn" if is_video else "primaryBtn")
+            self.btn_main_rec.setText("Собираю MP4…" if is_video else "Сохраняю…")
+            self.btn_main_rec.setIcon(make_line_icon("rec_dot", "#00000000", 1))
             self.btn_main_rec.setEnabled(False)
+            self.btn_video_rec.hide()
+            self.btn_region_rec.hide()
+            self.vu_meter.set_level(0.0)
+            self.peak_hint.setText("Финализация файла…")
+            self.peak_hint.setStyleSheet("color: #4ADE80;")
         else:
+            self.btn_main_rec.setObjectName("videoBtn" if is_video else "primaryBtn")
             self.btn_main_rec.setText("Стоп и в чат")
             self.btn_main_rec.setIcon(make_line_icon("stop", "#FFFFFF", 12))
             self.btn_main_rec.setEnabled(True)
+            self.btn_video_rec.hide()
+            self.btn_region_rec.hide()
+        self.btn_main_rec.style().unpolish(self.btn_main_rec)
+        self.btn_main_rec.style().polish(self.btn_main_rec)
 
         self.btn_pause.setVisible(is_active)
         self.btn_cancel.setVisible(is_active)
@@ -1597,18 +2384,43 @@ class VoiceMemoApp(QWidget):
         self.btn_pause.setIcon(make_line_icon("play" if rs == "paused" else "pause", "#D7DCE6", 12))
 
         hk = str(self.store.get("hotkey", ""))
-        mode_tag = " [зажим]" if self.store.get("hotkey_mode") == "hold" and hk else ""
-        self.key_badge.setText(f"{hk}{mode_tag}" if hk else "Без клавиши")
-        self.live_wave.set_data(st["levels"], rs)
+        vhk = str(self.store.get("video_hotkey", ""))
+        if is_video:
+            badge_txt = vhk or "Без клавиши"
+        elif rs != "idle":
+            mode_tag = " [зажим]" if self.store.get("hotkey_mode") == "hold" and hk else ""
+            badge_txt = f"{hk}{mode_tag}" if hk else "Без клавиши"
+        else:
+            parts = [p for p in (hk, vhk) if p]
+            badge_txt = " / ".join(parts) if parts else "Без клавиш"
+        self.key_badge.setText(badge_txt)
+        compact = len(badge_txt) > 18
+        self.key_badge.setStyleSheet("font-size: 9.5px; padding: 3px 7px;" if compact else "")
+        fm = self.key_badge.fontMetrics()
+        self.key_badge.setFixedWidth(min(176, max(54, fm.horizontalAdvance(badge_txt) + (18 if compact else 22))))
+        self.btn_video_rec.setToolTip(f"Записать экран со звуком ({vhk})" if vhk else "Записать экран со звуком")
+        rhk = str(self.store.get("video_region_hotkey", ""))
+        self.btn_region_rec.setToolTip(f"Выделить область экрана ({rhk})" if rhk else "Выделить область экрана")
+
+        self.live_wave.set_data(st["levels"], rs, record_mode=mode_str)
         self.timer_lbl.setText(format_timer(st["elapsed_sec"]))
 
-        ico = make_app_icon("recording" if rs == "recording" else ("paused" if rs == "paused" else "idle"))
+        ico_state = "video_recording" if (is_video and rs == "recording") else ("recording" if rs == "recording" else ("paused" if rs == "paused" else "idle"))
+        ico = make_app_icon(ico_state)
         self.tray.setIcon(ico)
         self.setWindowIcon(ico)
-        self.act_rec.setText("Остановить запись" if is_active else "Начать запись")
+        self.act_rec.setText("Остановить запись ГС" if (not is_video and is_active) else "Начать запись ГС")
+        self.act_vrec.setText("Остановить видео" if (is_video and is_active) else "Записать экран")
 
         if not self._flash_active:
-            self.pill.set_visual_state(rs, st["elapsed_sec"], st["levels"][-10:], self._phase)
+            self.pill.set_visual_state(
+                rs,
+                st["elapsed_sec"],
+                st["levels"][-12:],
+                self._phase,
+                record_mode=mode_str,
+                enabled=bool(self.store.get("show_pill", True)),
+            )
         self._update_editor()
 
     def _update_editor(self) -> None:
@@ -1619,67 +2431,125 @@ class VoiceMemoApp(QWidget):
             return
         self.editor_empty.hide()
         self.editor_body.show()
+        is_vid = rec.get("kind") == "video"
         self.ed_file.setText(rec["filename"])
-        fmt = "OPUS" if rec["ext"] == "ogg" else rec["ext"].upper()
-        copied = " · ✓ вставлено" if rec.get("copied") else ""
-        self.ed_meta.setText(f"{rec['created_label']} · {rec['duration_label']} · {rec['size_label']} · {fmt}{copied}")
-        self.seek_wave.set_peaks(rec.get("peaks", []))
+        copied = " · ✓" if rec.get("copied") else ""
+
+        if is_vid:
+            w, h = int(rec.get("width") or 0), int(rec.get("height") or 0)
+            fps = rec.get("fps")
+            fps_s = f"{float(fps):.0f}fps" if fps else ""
+            enc = str(rec.get("encoder") or "").replace("h264_", "").upper()
+            short_res = f"{min(w, h)}p" if w > 0 and h > 0 else rec["ext"].upper()
+            full_res = f"{w}×{h}" if w > 0 and h > 0 else rec["ext"].upper()
+            parts = [rec["created_label"], rec["duration_label"], rec["size_label"], short_res]
+            if fps_s:
+                parts.append(fps_s)
+            if enc:
+                parts.append(enc)
+            self.ed_meta.setText(" · ".join(parts) + copied)
+            badge = " · ".join(p for p in (full_res, f"{float(fps):.0f} fps" if fps else "") if p)
+            self.video_preview.set_video(str(rec.get("thumb_path") or ""), meta_badge=badge)
+            self.media_stack.setFixedHeight(86)
+            self.media_stack.setCurrentIndex(1)
+            self.btn_speed.hide()
+            self.btn_open_ext.show()
+            self.btn_ed_copy.setObjectName("videoBtn")
+            self.btn_ed_short.setText("«чекни видео»")
+        else:
+            fmt = "OPUS" if rec["ext"] == "ogg" else rec["ext"].upper()
+            self.ed_meta.setText(f"{rec['created_label']} · {rec['duration_label']} · {rec['size_label']} · {fmt}{copied}")
+            self.seek_wave.set_peaks(rec.get("peaks", []))
+            self.media_stack.setFixedHeight(34)
+            self.media_stack.setCurrentIndex(0)
+            self.btn_speed.show()
+            self.btn_open_ext.hide()
+            self.btn_ed_copy.setObjectName("primaryBtn")
+            self.btn_ed_short.setText("«чекни ГС»")
+            spd = float(self.store.get("playback_speed", 1.0))
+            self.btn_speed.setText(f"{int(spd)}×" if spd.is_integer() else f"{spd:.1f}×")
+            playing_path, cur, tot, ratio = self.player.progress()
+            if playing_path == rec["path"] and tot > 0:
+                self.btn_ed_play.setIcon(make_line_icon("stop", "#FFFFFF", 13))
+                self.seek_wave.set_ratio(ratio)
+                self.ed_time.setText(f"{format_duration(cur)} / {format_duration(tot)}")
+            else:
+                self.btn_ed_play.setIcon(make_line_icon("play", "#FFFFFF", 14))
+                self.seek_wave.set_ratio(0.0)
+                self.ed_time.setText(rec["duration_label"])
+        self.btn_ed_copy.style().unpolish(self.btn_ed_copy)
+        self.btn_ed_copy.style().polish(self.btn_ed_copy)
+
         if not self.inp_note.hasFocus():
             self.inp_note.setText(rec.get("note", ""))
+            self.inp_note.setCursorPosition(0)
 
-        spd = float(self.store.get("playback_speed", 1.0))
-        self.btn_speed.setText(f"{int(spd)}×" if spd.is_integer() else f"{spd:.1f}×")
-
-        confirming = self._confirm_delete == rec["filename"]
+        del_key = self._meta_key(rec)
+        confirming = self._confirm_delete == del_key
         self.btn_ed_del.setText("Точно?" if confirming else "Удалить")
         self.btn_ed_del.setProperty("confirm", confirming)
         self.btn_ed_del.style().unpolish(self.btn_ed_del)
         self.btn_ed_del.style().polish(self.btn_ed_del)
 
-        playing_path, cur, tot, ratio = self.player.progress()
-        if playing_path == rec["path"] and tot > 0:
-            self.btn_ed_play.setIcon(make_line_icon("stop", "#FFFFFF", 13))
-            self.seek_wave.set_ratio(ratio)
-            self.ed_time.setText(f"{format_duration(cur)} / {format_duration(tot)}")
-        else:
-            self.btn_ed_play.setIcon(make_line_icon("play", "#FFFFFF", 14))
-            self.seek_wave.set_ratio(0.0)
-            self.ed_time.setText(rec["duration_label"])
+    @staticmethod
+    def _meta_key(rec: dict[str, Any]) -> str:
+        return f"video:{rec['filename']}" if rec.get("kind") == "video" else rec["filename"]
 
     def _filtered_recordings(self) -> list[dict[str, Any]]:
         q = self._search_text.strip().lower()
         out = []
         for r in self._recordings:
+            if self._filter == "audio" and r.get("kind") == "video":
+                continue
+            if self._filter == "video" and r.get("kind") != "video":
+                continue
             if self._filter == "new" and r.get("copied"):
                 continue
             if self._filter == "noted" and not r.get("note"):
                 continue
             if q:
-                hay = f"{r['filename']} {r['created_label']} {r.get('note', '')} {r['ext']}".lower()
+                hay = f"{r['filename']} {r['created_label']} {r.get('note', '')} {r['ext']} {r.get('kind', '')}".lower()
                 if q not in hay:
                     continue
             out.append(r)
         return out
 
     def refresh_recordings(self) -> None:
-        self._recordings = self.store.list_recordings(limit=80)
+        audios = self.store.list_recordings(limit=80)
+        videos = self.store.list_videos(limit=80)
+        combined = audios + videos
+        combined.sort(key=lambda r: float(r.get("created_ts") or 0.0), reverse=True)
+        self._recordings = combined[:100]
+
         if self._selected:
+            sel_key = self._meta_key(self._selected)
             self._selected = next(
-                (r for r in self._recordings if r["filename"] == self._selected["filename"]),
+                (r for r in self._recordings if self._meta_key(r) == sel_key),
                 self._recordings[0] if self._recordings else None,
             )
         elif self._recordings:
             self._selected = self._recordings[0]
 
-        count, total_bytes = self.store.folder_stats()
-        self.rail_footer.setText(
-            f"VoiceInbox · {_ru_files(count)} · {format_size(total_bytes)}" if count else "VoiceInbox · пусто"
-        )
+        acnt, abytes = self.store.folder_stats()
+        vcnt, vbytes = self.store.video_folder_stats()
+        total_b = abytes + vbytes
+        if acnt or vcnt:
+            parts = []
+            if acnt:
+                parts.append(f"{acnt} ГС")
+            if vcnt:
+                parts.append(f"{vcnt} видео")
+            self.rail_footer.setText(f"{' · '.join(parts)} · {format_size(total_b)}")
+        else:
+            self.rail_footer.setText("VoiceInbox · пусто")
         self._update_chips()
         self._render_list()
         self._update_editor()
-        # Lazily compute real peaks for any pre-existing files without cached waveform
-        missing = [r for r in self._recordings if not r.get("peaks") and r["filename"] not in self._peaks_pending]
+        # Lazily compute real peaks for any pre-existing audio files without cached waveform
+        missing = [
+            r for r in self._recordings
+            if r.get("kind") != "video" and not r.get("peaks") and r["filename"] not in self._peaks_pending
+        ]
         if missing:
             for r in missing[:12]:
                 self._peaks_pending.add(r["filename"])
@@ -1687,12 +2557,21 @@ class VoiceMemoApp(QWidget):
 
     def _compute_missing_peaks(self, items: list[dict[str, Any]]) -> None:
         for r in items:
-            peaks = compute_peaks_file(Path(r["path"]))
-            if peaks:
+            if self._quitting:
+                return
+            if r.get("kind") == "video":
+                continue
+            p = Path(r["path"])
+            if not p.is_file():
+                continue
+            peaks = compute_peaks_file(p)
+            if peaks and p.is_file() and not self._quitting:
                 self.store.upsert_meta(r["filename"], peaks=peaks)
                 self.peaks_ready.emit(r["filename"], peaks)
 
     def _on_peaks_ready(self, filename: str, peaks: list[float]) -> None:
+        if self._quitting:
+            return
         self._peaks_pending.discard(filename)
         for r in self._recordings:
             if r["filename"] == filename:
@@ -1704,7 +2583,9 @@ class VoiceMemoApp(QWidget):
 
     def _update_chips(self) -> None:
         for k, b in self.chip_btns.items():
-            b.setProperty("active", k == self._filter)
+            is_act = k == self._filter
+            b.setProperty("active", is_act and k != "video")
+            b.setProperty("active_video", is_act and k == "video")
             b.style().unpolish(b)
             b.style().polish(b)
 
@@ -1728,21 +2609,37 @@ class VoiceMemoApp(QWidget):
 
         rows = self._filtered_recordings()
         if not rows:
-            msg = "Нет совпадений" if self._recordings else "Пока пусто.\nНажми Pause или запись."
+            if self._recordings:
+                msg = "Нет совпадений"
+            else:
+                hk = str(self.store.get("hotkey", "")).strip()
+                vhk = str(self.store.get("video_hotkey", "")).strip()
+                if hk and vhk:
+                    msg = f"Пока пусто.\nНажми {hk} (ГС) или {vhk} (Экран)."
+                elif hk:
+                    msg = f"Пока пусто.\nНажми {hk} или кнопку записи."
+                elif vhk:
+                    msg = f"Пока пусто.\nНажми {vhk} или кнопку записи."
+                else:
+                    msg = "Пока пусто.\nНажми кнопку записи."
             empty = QLabel(msg)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet("color: #626977; padding: 24px 8px; border: 1px dashed #222630; border-radius: 9px;")
             self.list_lay.insertWidget(0, empty)
             return
 
-        sel = self._selected["filename"] if self._selected else ""
+        sel_key = self._meta_key(self._selected) if self._selected else ""
         for i, rec in enumerate(rows):
-            row = DeckItemRow(rec, selected=(rec["filename"] == sel))
+            is_sel = self._meta_key(rec) == sel_key
+            if rec.get("kind") == "video":
+                row = VideoItemRow(rec, selected=is_sel)
+            else:
+                row = DeckItemRow(rec, selected=is_sel)
             row.clicked.connect(self._select_rec)
             self.list_lay.insertWidget(i, row)
 
     def _select_rec(self, rec: dict[str, Any]) -> None:
-        if self._selected and self._selected["filename"] != rec["filename"]:
+        if self._selected and self._meta_key(self._selected) != self._meta_key(rec):
             self.player.stop()
         self._selected = rec
         self._confirm_delete = ""
@@ -1750,7 +2647,7 @@ class VoiceMemoApp(QWidget):
         self._render_list()
 
     def _play_selected(self) -> None:
-        if not self._selected:
+        if not self._selected or self._selected.get("kind") == "video":
             return
         try:
             spd = float(self.store.get("playback_speed", 1.0))
@@ -1761,8 +2658,16 @@ class VoiceMemoApp(QWidget):
         except Exception as exc:
             self._show_error(str(exc))
 
+    def _open_selected_video(self) -> None:
+        if not self._selected or self._selected.get("kind") != "video":
+            return
+        try:
+            os.startfile(str(self._selected["path"]))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._show_error(str(exc))
+
     def _on_seek(self, ratio: float) -> None:
-        if not self._selected:
+        if not self._selected or self._selected.get("kind") == "video":
             return
         if self.player.playing_file == self._selected["path"]:
             self.player.seek(ratio)
@@ -1793,46 +2698,58 @@ class VoiceMemoApp(QWidget):
         note = self.inp_note.text().strip()
         if note == self._selected.get("note", ""):
             return
-        self.store.upsert_meta(self._selected["filename"], note=note)
+        self.store.upsert_meta(self._meta_key(self._selected), note=note)
         self._selected["note"] = note
         self._render_list()
 
     def _copy_record(self, rec: dict[str, Any], silent: bool = False) -> None:
-        text = self.store.format_prompt(rec["path"])
+        is_vid = rec.get("kind") == "video"
+        text = self.store.format_video_prompt(rec["path"]) if is_vid else self.store.format_prompt(rec["path"])
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(text)
-        self.store.upsert_meta(rec["filename"], copied=True)
+        mkey = self._meta_key(rec)
+        self.store.upsert_meta(mkey, copied=True)
         rec["copied"] = True
-        if self._selected and self._selected["filename"] == rec["filename"]:
+        if self._selected and self._meta_key(self._selected) == mkey:
             self._selected["copied"] = True
         self._update_editor()
         self._render_list()
         if not silent and self.store.get("show_pill", True):
-            self._flash_pill("✓ Скопировано", ok=True)
+            self._flash_pill("✓ Скопировано", ok=True, record_mode="video" if is_vid else "audio")
 
     def _copy_short_trigger(self) -> None:
+        is_vid = bool(self._selected and self._selected.get("kind") == "video")
+        text = SHORT_VIDEO_PROMPT_TEMPLATE if is_vid else SHORT_PROMPT_TEMPLATE
         cb = QApplication.clipboard()
         if cb is not None:
-            cb.setText(SHORT_PROMPT_TEMPLATE)
+            cb.setText(text)
         if self.store.get("show_pill", True):
-            self._flash_pill("✓ «чекни последние ГС»", ok=True)
+            self._flash_pill(
+                "✓ «чекни видео»" if is_vid else "✓ «чекни последние ГС»",
+                ok=True,
+                record_mode="video" if is_vid else "audio",
+            )
 
     def _delete_record(self, rec: dict[str, Any]) -> None:
+        is_vid = rec.get("kind") == "video"
+        mkey = self._meta_key(rec)
         name = rec["filename"]
-        if self._confirm_delete != name:
-            self._confirm_delete = name
+        if self._confirm_delete != mkey:
+            self._confirm_delete = mkey
             self._confirm_timer.start(3000)
             self._update_editor()
             return
         self._confirm_delete = ""
         self._confirm_timer.stop()
         try:
-            if self.player.playing_file == rec["path"]:
+            if not is_vid and self.player.playing_file == rec["path"]:
                 self.player.stop()
-            p = self.store.resolve_safe(name)
+            p = self.store.resolve_safe_video(name) if is_vid else self.store.resolve_safe(name)
             p.unlink()
-            self.store.remove_meta(name)
+            if is_vid and hasattr(self.store, "_remove_thumb"):
+                self.store._remove_thumb(str(rec.get("thumb_path") or ""))
+            self.store.remove_meta(mkey)
             self._selected = None
             self.refresh_recordings()
         except Exception as exc:
@@ -1846,13 +2763,21 @@ class VoiceMemoApp(QWidget):
     def _toggle_settings(self) -> None:
         if self.main_stack.currentIndex() == 0:
             self._devices = list_input_devices()
+            self._monitors = list_monitors()
             self._load_settings_draft()
             self.main_stack.setCurrentIndex(1)
+            self._sc_space.setEnabled(False)
+            self._sc_pause.setEnabled(False)
+            self._sc_esc.setEnabled(False)
             self.btn_settings.setProperty("active", True)
             self._restart_mic_monitor_if_open()
         else:
+            self._resume_hotkeys_after_capture()
             self.mic_monitor.stop()
             self.main_stack.setCurrentIndex(0)
+            self._sc_space.setEnabled(True)
+            self._sc_pause.setEnabled(True)
+            self._sc_esc.setEnabled(True)
             self.btn_settings.setProperty("active", False)
             self._ensure_timer()
         self.btn_settings.style().unpolish(self.btn_settings)
@@ -1863,6 +2788,7 @@ class VoiceMemoApp(QWidget):
             self.main_stack.currentIndex() == 1
             and self.set_stack.currentIndex() == 0
             and self.recorder.state == "idle"
+            and self.video_recorder.state == "idle"
         ):
             dev = str(self.cmb_dev.currentData() or "")
             self.mic_monitor.start(dev)
@@ -1890,6 +2816,40 @@ class VoiceMemoApp(QWidget):
         self._pick_mode(str(self.store.get("hotkey_mode", "toggle")))
         self._pick_clean_days(int(self.store.get("auto_clean_days", 0)))
 
+        # Video settings draft
+        p_idx = self.cmb_vprofile.findData(str(self.store.get("video_profile", "ai_ui")))
+        self.cmb_vprofile.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+
+        self.cmb_vsource.clear()
+        self.cmb_vsource.addItem("Под курсором (авто)", "cursor")
+        for m in self._monitors:
+            self.cmb_vsource.addItem(m["label"], f"monitor:{m['hmonitor']}")
+        self.cmb_vsource.addItem("Всегда выбирать область", "region")
+        want_src = str(self.store.get("video_source", "cursor"))
+        s_idx = self.cmb_vsource.findData(want_src)
+        if s_idx < 0 and want_src.startswith("monitor:"):
+            self.cmb_vsource.addItem("Монитор (отключён)", want_src)
+            s_idx = self.cmb_vsource.findData(want_src)
+        self.cmb_vsource.setCurrentIndex(s_idx if s_idx >= 0 else 0)
+
+        b_idx = self.cmb_vbackend.findData(str(self.store.get("video_backend", "auto")))
+        self.cmb_vbackend.setCurrentIndex(b_idx if b_idx >= 0 else 0)
+        e_idx = self.cmb_vencoder.findData(str(self.store.get("video_encoder", "auto")))
+        self.cmb_vencoder.setCurrentIndex(e_idx if e_idx >= 0 else 0)
+        self.sw_vmic.setChecked(bool(self.store.get("video_record_mic", True)))
+        self.sw_vcursor.setChecked(bool(self.store.get("video_cursor", True)))
+
+        self._draft_video_hk = str(self.store.get("video_hotkey", "F10"))
+        self.vkey_cap.set_spec(self._draft_video_hk)
+        self._draft_region_hk = str(self.store.get("video_region_hotkey", "Shift+F10"))
+        self.rkey_cap.set_spec(self._draft_region_hk)
+
+        self.inp_vdir.setText(str(self.store.get("video_dir", "")))
+        self.inp_vdir.setCursorPosition(0)
+        self.inp_vtpl.setText(str(self.store.get("video_prompt_template", DEFAULT_VIDEO_PROMPT_TEMPLATE)))
+        self.inp_vtpl.setCursorPosition(0)
+        self._refresh_caps_label()
+
         self.inp_dir.setText(str(self.store.get("recordings_dir", "")))
         self.inp_dir.setCursorPosition(0)
         self.inp_tpl.setText(str(self.store.get("prompt_template", DEFAULT_PROMPT_TEMPLATE)))
@@ -1900,10 +2860,26 @@ class VoiceMemoApp(QWidget):
         self.sw_paste.setChecked(bool(self.store.get("auto_paste", True)))
         self.sw_enter.setChecked(bool(self.store.get("auto_enter", False)))
         self.sw_pill.setChecked(bool(self.store.get("show_pill", True)))
+        self._pick_pill_behavior(str(self.store.get("pill_behavior", "on_record")))
+        self._pick_pill_position(str(self.store.get("pill_position", "top_center")))
         self.sw_auto.setChecked(bool(self.store.get("autostart", False)))
 
-        cnt, sz = self.store.folder_stats()
-        self.folder_info.setText(f"Сейчас в папке: {_ru_files(cnt)} · {format_size(sz)}")
+        acnt, asz = self.store.folder_stats()
+        vcnt, vsz = self.store.video_folder_stats()
+        self.folder_info.setText(
+            f"Аудио: {_ru_files(acnt)} ({format_size(asz)}) · Видео: {_ru_files(vcnt)} ({format_size(vsz)})"
+        )
+        # Reset hotkey status labels to actual registered state (clears stale draft text on Cancel).
+        self._update_hk_status(
+            self.hotkeys.is_slot_registered("audio"),
+            self.hotkeys.get_slot_error("audio"),
+        )
+        self._update_vhk_status(
+            self.hotkeys.is_slot_registered("video"),
+            self.hotkeys.get_slot_error("video"),
+            self.hotkeys.is_slot_registered("region"),
+            self.hotkeys.get_slot_error("region"),
+        )
 
     def _pick_fmt(self, key: str) -> None:
         self._draft_fmt = key
@@ -1926,14 +2902,53 @@ class VoiceMemoApp(QWidget):
             b.style().unpolish(b)
             b.style().polish(b)
 
+    def _pick_pill_behavior(self, key: str) -> None:
+        self._draft_pill_behavior = key
+        for k, b in self.pill_beh_btns.items():
+            b.setProperty("selected", k == key)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _pick_pill_position(self, key: str) -> None:
+        self._draft_pill_position = key
+        for k, b in self.pill_pos_btns.items():
+            b.setProperty("selected", k == key)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
     def _on_key_captured(self, spec: str) -> None:
         self._draft_hk = spec
-        self.hk_status.setText(f"Будет назначено: {spec or 'выключено'} (нажми Сохранить)")
-        self.hk_status.setStyleSheet("color: #FF9C85;")
+        self._resume_hotkeys_after_capture()
+        if self._draft_hk_mode == "hold" and spec.strip().upper() == "PAUSE":
+            self.hk_status.setText("⚠ Pause плохо работает в режиме Зажим (лучше Тоггл или F8/F9)")
+            self.hk_status.setStyleSheet("color: #F59E0B;")
+        else:
+            self.hk_status.setText(f"Будет назначено: {spec or 'выключено'} (нажми Сохранить)")
+            self.hk_status.setStyleSheet("color: #FF9C85;")
+
+    def _on_video_key_captured(self, spec: str) -> None:
+        self._draft_video_hk = spec
+        self._resume_hotkeys_after_capture()
+        self.vhk_status.setText(f"Видео: {spec or 'выключено'} (нажми Сохранить)")
+        self.vhk_status.setStyleSheet("color: #38BDF8;")
+
+    def _on_region_key_captured(self, spec: str) -> None:
+        self._draft_region_hk = spec
+        self._resume_hotkeys_after_capture()
+        self.vhk_status.setText(f"Область: {spec or 'выключено'} (нажми Сохранить)")
+        self.vhk_status.setStyleSheet("color: #38BDF8;")
 
     def _apply_preset_key(self, spec: str) -> None:
         self.key_cap.set_spec(spec)
         self._on_key_captured(spec)
+
+    def _apply_video_preset_key(self, spec: str) -> None:
+        self.vkey_cap.set_spec(spec)
+        self._on_video_key_captured(spec)
+
+    def _apply_region_preset_key(self, spec: str) -> None:
+        self.rkey_cap.set_spec(spec)
+        self._on_region_key_captured(spec)
 
     def _update_hk_status(self, ok: bool, err: str) -> None:
         spec = str(self.store.get("hotkey", ""))
@@ -1947,14 +2962,55 @@ class VoiceMemoApp(QWidget):
             self.hk_status.setText(f"⚠ {err}")
             self.hk_status.setStyleSheet("color: #EF4444;")
 
+    def _update_vhk_status(self, ok_v: bool, err_v: str, ok_r: bool, err_r: str) -> None:
+        parts: list[str] = []
+        vspec = str(self.store.get("video_hotkey", ""))
+        rspec = str(self.store.get("video_region_hotkey", ""))
+        has_err = False
+        if vspec:
+            if ok_v:
+                parts.append(f"✓ Экран: {vspec}")
+            elif err_v:
+                parts.append(f"⚠ Экран: {err_v}")
+                has_err = True
+            else:
+                parts.append(f"Экран: {vspec} (ожидает)")
+        if rspec:
+            if ok_r:
+                parts.append(f"✓ Область: {rspec}")
+            elif err_r:
+                parts.append(f"⚠ Область: {err_r}")
+                has_err = True
+            else:
+                parts.append(f"Область: {rspec} (ожидает)")
+        if not parts:
+            self.vhk_status.setText("Клавиши видео выключены")
+            self.vhk_status.setStyleSheet("color: #7D8596;")
+        else:
+            self.vhk_status.setText(" · ".join(parts))
+            self.vhk_status.setStyleSheet("color: #EF4444;" if has_err else "color: #22C55E;")
+
     def _browse_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Выбери папку VoiceInbox", self.inp_dir.text())
         if folder:
             self.inp_dir.setText(folder)
 
+    def _browse_video_dir(self) -> None:
+        start = self.inp_vdir.text().strip() or str(self.store.ensure_video_dir())
+        folder = QFileDialog.getExistingDirectory(self, "Выбери папку для видео", start)
+        if folder:
+            self.inp_vdir.setText(folder)
+
     def _save_settings(self) -> None:
+        if self._busy_op or self.recorder.state != "idle" or self.video_recorder.state != "idle":
+            self._show_error("Сначала останови запись, чтобы сохранить настройки")
+            self._toggle_settings()
+            return
         new_dir = self.inp_dir.text().strip() or str(self.store.ensure_recordings_dir())
         Path(new_dir).mkdir(parents=True, exist_ok=True)
+        new_vdir = self.inp_vdir.text().strip()
+        if new_vdir:
+            Path(new_vdir).mkdir(parents=True, exist_ok=True)
         new_auto = self.sw_auto.isChecked()
         new_pill = self.sw_pill.isChecked()
 
@@ -1965,16 +3021,28 @@ class VoiceMemoApp(QWidget):
             hotkey_mode=self._draft_hk_mode,
             recordings_dir=new_dir,
             prompt_template=self.inp_tpl.text().strip() or DEFAULT_PROMPT_TEMPLATE,
+            video_dir=new_vdir,
+            video_hotkey=self._draft_video_hk,
+            video_region_hotkey=self._draft_region_hk,
+            video_profile=str(self.cmb_vprofile.currentData() or "ai_ui"),
+            video_source=str(self.cmb_vsource.currentData() or "cursor"),
+            video_backend=str(self.cmb_vbackend.currentData() or "auto"),
+            video_encoder=str(self.cmb_vencoder.currentData() or "auto"),
+            video_record_mic=self.sw_vmic.isChecked(),
+            video_cursor=self.sw_vcursor.isChecked(),
+            video_prompt_template=self.inp_vtpl.text().strip() or DEFAULT_VIDEO_PROMPT_TEMPLATE,
             beep=self.sw_beep.isChecked(),
             auto_copy=self.sw_copy.isChecked(),
             auto_paste=self.sw_paste.isChecked(),
             auto_enter=self.sw_enter.isChecked(),
             show_pill=new_pill,
+            pill_behavior=self._draft_pill_behavior,
+            pill_position=self._draft_pill_position,
+            pill_pos=None if self._draft_pill_position in ("top_center", "bottom_right") else self.store.get("pill_pos"),
             autostart=new_auto,
             auto_clean_days=self._draft_clean_days,
         )
-        ok, err = self.hotkeys.register(self._draft_hk)
-        self._update_hk_status(ok, err)
+        ok_a, ok_v, ok_r = self._register_all_hotkeys()
         try:
             set_autostart(new_auto, APP_DIR, self.icon_path)
         except Exception as exc:
@@ -1984,20 +3052,22 @@ class VoiceMemoApp(QWidget):
             self.store.cleanup_old(self._draft_clean_days)
 
         self.act_pill.setChecked(new_pill)
-        if new_pill:
-            self._position_pill()
-            self.pill.show()
-        else:
-            self.pill.hide()
+        self._position_pill()
 
         self.mic_monitor.stop()
         self.refresh_recordings()
-        self._toggle_settings()
         self._sync_ui()
+        # Keep Settings open if any hotkey failed to register so the red error is visible.
+        if not (ok_a and ok_v and ok_r):
+            target_tab = 2 if not ok_a else 1
+            self._switch_settings_tab(target_tab)
+            return
+        self._toggle_settings()
 
     def _start_update_check(self, manual: bool = False) -> None:
-        if self._update_busy:
+        if self._update_busy or self._update_check_busy or self._quitting:
             return
+        self._update_check_busy = True
         if manual:
             self.upd_status_lbl.setText("Проверяю GitHub Releases…")
             self.upd_status_lbl.setStyleSheet("color: #8F96A6;")
@@ -2006,11 +3076,15 @@ class VoiceMemoApp(QWidget):
         def _worker() -> None:
             info = updater.check_latest_release(APP_VERSION)
             info["_manual"] = manual
-            self.update_checked.emit(info)
+            if not self._quitting:
+                self.update_checked.emit(info)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_update_checked(self, info: dict[str, Any]) -> None:
+        self._update_check_busy = False
+        if self._quitting:
+            return
         self.btn_check_upd.setEnabled(True)
         manual = bool(info.get("_manual", False))
         if not info.get("ok"):
@@ -2041,8 +3115,18 @@ class VoiceMemoApp(QWidget):
 
     def _on_update_badge_click(self) -> None:
         if self.main_stack.currentIndex() == 0:
-            self._toggle_settings()
-        self._switch_settings_tab(5)
+            self._devices = list_input_devices()
+            self._monitors = list_monitors()
+            self._load_settings_draft()
+            self.set_stack.setCurrentIndex(6)
+            self.main_stack.setCurrentIndex(1)
+            self._sc_space.setEnabled(False)
+            self._sc_pause.setEnabled(False)
+            self._sc_esc.setEnabled(False)
+            self.btn_settings.setProperty("active", True)
+            self.btn_settings.style().unpolish(self.btn_settings)
+            self.btn_settings.style().polish(self.btn_settings)
+        self._switch_settings_tab(6)
 
     def _start_update_install(self) -> None:
         info = self._update_info
@@ -2071,16 +3155,24 @@ class VoiceMemoApp(QWidget):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_update_progress(self, pct: int) -> None:
+        if self._quitting:
+            return
         self.upd_status_lbl.setText(f"Скачиваю обновление… {pct}%")
 
     def _on_update_download_done(self, exe_path_str: str, err: str) -> None:
         self._update_busy = False
+        if self._quitting:
+            return
         self.btn_install_upd.setEnabled(True)
         self.btn_check_upd.setEnabled(True)
         self.btn_update_badge.setEnabled(True)
         if err or not exe_path_str:
             self.upd_status_lbl.setText(f"Ошибка обновления: {err}")
             self.upd_status_lbl.setStyleSheet("color: #EF4444;")
+            return
+        if self.recorder.state != "idle" or self.video_recorder.state != "idle":
+            self.upd_status_lbl.setText("Файл скачан, но идёт запись. Останови запись и нажми «Обновить».")
+            self.upd_status_lbl.setStyleSheet("color: #F59E0B;")
             return
         try:
             self.upd_status_lbl.setText("SHA-256 ок! Перезапускаю новую версию…")
@@ -2097,6 +3189,12 @@ class VoiceMemoApp(QWidget):
         except Exception as exc:
             self._show_error(str(exc))
 
+    def _open_video_folder(self) -> None:
+        try:
+            os.startfile(str(self.store.ensure_video_dir()))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._show_error(str(exc))
+
     def _reveal_selected(self) -> None:
         if not self._selected:
             self._open_folder()
@@ -2109,11 +3207,8 @@ class VoiceMemoApp(QWidget):
 
     def _toggle_pill_from_tray(self, checked: bool) -> None:
         self.store.update(show_pill=checked)
-        if checked:
-            self._position_pill()
-            self.pill.show()
-        else:
-            self.pill.hide()
+        self._position_pill()
+        self._sync_ui()
 
     def _toggle_main_window(self) -> None:
         if self.isVisible() and not self.isMinimized():
@@ -2124,7 +3219,7 @@ class VoiceMemoApp(QWidget):
     def _show_main_window(self) -> None:
         self.refresh_recordings()
         self._sync_ui()
-        self.show()
+        self.showNormal()
         self.raise_()
         self.activateWindow()
         enable_dark_rounded_window(int(self.winId()))
@@ -2147,10 +3242,17 @@ class VoiceMemoApp(QWidget):
         self._quitting = True
         self._ui_timer.stop()
         self._ptt_timer.stop()
+        self._flash_timer.stop()
+        self._confirm_timer.stop()
         self.mic_monitor.stop()
         self.player.stop()
+        self._region_overlay.close()
         if self.recorder.state in ("recording", "paused"):
             self.recorder.cancel()
+        if self.video_recorder.state in ("recording", "paused"):
+            self.video_recorder.cancel()
+        elif self.video_recorder.state == "saving":
+            self.video_recorder.abort_saving()
         self.hotkeys.close()
         self.wake.close()
         self.pill.close()
@@ -2158,7 +3260,28 @@ class VoiceMemoApp(QWidget):
         QApplication.quit()
 
 
+def _enable_crash_log() -> None:
+    try:
+        import faulthandler
+        import traceback
+        log_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceMemo"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = (log_dir / "crash.log").open("a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=fh, all_threads=True)
+
+        def _hook(exc_type, exc_val, exc_tb) -> None:
+            fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Unhandled exception:\n")
+            traceback.print_exception(exc_type, exc_val, exc_tb, file=fh)
+            fh.flush()
+
+        sys.excepthook = _hook
+        threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value, args.exc_traceback)
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _enable_crash_log()
     if not acquire_single_instance_or_wake():
         return 0
     app = QApplication(sys.argv)

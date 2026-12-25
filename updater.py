@@ -26,19 +26,50 @@ UPDATE_LOG_PATH = UPDATE_DIR / "update.log"
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
+_VERSION_RE = re.compile(r"^[vV]?(\d+(?:\.\d+){0,3})(?:([-+])(.*))?$")
+
+
+def _parse_version_full(tag: str) -> tuple[tuple[int, ...], bool, str]:
+    m = _VERSION_RE.match(tag.strip())
+    if not m:
+        return (0,), False, ""
+    nums = tuple(int(n) for n in m.group(1).split("."))
+    sep = m.group(2)
+    rest = (m.group(3) or "").strip()
+    is_prerelease = sep == "-"
+    return nums, is_prerelease, rest if is_prerelease else ""
+
+
+def _prerelease_key(pre: str) -> tuple[tuple[int, int | str], ...]:
+    parts: list[tuple[int, int | str]] = []
+    for tok in re.split(r"[.-]", pre):
+        if not tok:
+            continue
+        if tok.isdigit():
+            parts.append((0, int(tok)))
+        else:
+            parts.append((1, tok.lower()))
+    return tuple(parts)
+
+
 def parse_version(tag: str) -> tuple[int, ...]:
-    cleaned = tag.strip().lstrip("vV")
-    nums = re.findall(r"\d+", cleaned)
-    return tuple(int(n) for n in nums[:4]) if nums else (0,)
+    nums, _, _ = _parse_version_full(tag)
+    return nums
 
 
 def is_newer(remote_tag: str, current_version: str) -> bool:
-    r = parse_version(remote_tag)
-    c = parse_version(current_version)
-    max_len = max(len(r), len(c))
-    r = r + (0,) * (max_len - len(r))
-    c = c + (0,) * (max_len - len(c))
-    return r > c
+    r_nums, r_pre, r_pre_str = _parse_version_full(remote_tag)
+    c_nums, c_pre, c_pre_str = _parse_version_full(current_version)
+    max_len = max(len(r_nums), len(c_nums))
+    r_pad = r_nums + (0,) * (max_len - len(r_nums))
+    c_pad = c_nums + (0,) * (max_len - len(c_nums))
+    if r_pad != c_pad:
+        return r_pad > c_pad
+    if r_pre != c_pre:
+        return c_pre and not r_pre
+    if r_pre and c_pre:
+        return _prerelease_key(r_pre_str) > _prerelease_key(c_pre_str)
+    return False
 
 
 def cleanup_old_backups() -> None:
@@ -80,17 +111,19 @@ def _resolve_latest_tag_redirect(current_version: str, timeout: float = 8.0) -> 
 
 
 def _build_release_from_tag(tag: str, current_version: str) -> dict[str, Any]:
-    ver = tag.lstrip("vV")
-    exe_name = f"VoiceMemo-{tag}-Windows-x64.exe"
-    base = f"https://github.com/{REPO_SLUG}/releases/download/{tag}"
+    raw_tag = tag.strip()
+    ver = raw_tag.lstrip("vV")
+    tag_with_v = raw_tag if raw_tag.lower().startswith("v") else f"v{raw_tag}"
+    exe_name = f"VoiceMemo-{tag_with_v}-Windows-x64.exe"
+    base = f"https://github.com/{REPO_SLUG}/releases/download/{raw_tag}"
     return {
         "ok": True,
         "source": "redirect_fallback",
-        "has_update": is_newer(tag, current_version),
-        "tag": tag,
+        "has_update": is_newer(raw_tag, current_version),
+        "tag": raw_tag,
         "version": ver,
         "current_version": current_version,
-        "html_url": f"https://github.com/{REPO_SLUG}/releases/tag/{tag}",
+        "html_url": f"https://github.com/{REPO_SLUG}/releases/tag/{raw_tag}",
         "notes": "",
         "exe_name": exe_name,
         "exe_url": f"{base}/{exe_name}",
@@ -136,9 +169,9 @@ def check_latest_release(current_version: str, timeout: float = 8.0) -> dict[str
     for a in assets:
         name = str(a.get("name") or "")
         low = name.lower()
-        if low.endswith(".exe") and "voicememo" in low:
+        if exe_asset is None and low.endswith(".exe") and "voicememo" in low:
             exe_asset = a
-        elif low == "sha256sums.txt":
+        elif sums_asset is None and low == "sha256sums.txt":
             sums_asset = a
 
     newer = is_newer(tag, current_version)
@@ -192,44 +225,49 @@ def download_and_verify(
         raise RuntimeError("В релизе не найден EXE-файл")
 
     UPDATE_DIR.mkdir(parents=True, exist_ok=True)
-    new_exe = UPDATE_DIR / f"update_{release_info.get('version', 'new')}.exe"
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", str(release_info.get("version") or "new")) or "new"
+    new_exe = UPDATE_DIR / f"update_{safe_ver}.exe"
     tmp_exe = new_exe.with_suffix(".part")
+
+    if not sums_url:
+        tmp_exe.unlink(missing_ok=True)
+        raise RuntimeError("В релизе отсутствует SHA256SUMS.txt — обновление отменено")
 
     total = int(release_info.get("exe_size") or 0)
     downloaded = 0
-    req = _make_request(exe_url, current_version, accept="application/octet-stream")
-    with urllib.request.urlopen(req, timeout=90) as resp, tmp_exe.open("wb") as out:
-        if total <= 0:
-            cl = resp.headers.get("Content-Length")
-            if cl and cl.isdigit():
-                total = int(cl)
-        while True:
-            chunk = resp.read(128 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            if on_progress and total > 0:
-                on_progress(min(99, int(downloaded * 100 / total)))
+    try:
+        req = _make_request(exe_url, current_version, accept="application/octet-stream")
+        with urllib.request.urlopen(req, timeout=90) as resp, tmp_exe.open("wb") as out:
+            if total <= 0:
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    total = int(cl)
+            while True:
+                chunk = resp.read(128 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if on_progress and total > 0:
+                    on_progress(min(99, int(downloaded * 100 / total)))
 
-    if tmp_exe.stat().st_size < 1_000_000:
-        tmp_exe.unlink(missing_ok=True)
-        raise RuntimeError("Скачанный файл подозрительно мал — обновление отменено")
+        if tmp_exe.stat().st_size < 1_000_000:
+            raise RuntimeError("Скачанный файл подозрительно мал — обновление отменено")
 
-    if sums_url:
         req_s = _make_request(sums_url, current_version, accept="text/plain")
         with urllib.request.urlopen(req_s, timeout=20) as resp:
             sums_text = resp.read().decode("utf-8", errors="replace")
         expected = _parse_expected_sha(sums_text, exe_name)
         if not expected:
-            tmp_exe.unlink(missing_ok=True)
             raise RuntimeError(f"В SHA256SUMS.txt нет хеша для {exe_name}")
         actual = _sha256_file(tmp_exe)
         if actual != expected:
-            tmp_exe.unlink(missing_ok=True)
             raise RuntimeError("Контрольная сумма SHA-256 не совпала — файл отклонён")
 
-    os.replace(tmp_exe, new_exe)
+        os.replace(tmp_exe, new_exe)
+    except Exception:
+        tmp_exe.unlink(missing_ok=True)
+        raise
     if on_progress:
         on_progress(100)
     return new_exe
@@ -324,7 +362,7 @@ try {
     Write-Log "=== Update started: $curExe ==="
     Wait-ExitSafe ([int]$job.pid) "" 20
     if ([int]$job.parent_pid -gt 0) {
-        Wait-ExitSafe ([int]$job.parent_pid) $curExe 15
+        Wait-ExitSafe ([int]$job.parent_pid) $curExe 10
     }
     Start-Sleep -Milliseconds 600
 
@@ -359,7 +397,19 @@ try {
     } catch {
         Write-Log "swap failed, rolling back: $($_.Exception.Message)"
         if ($swapped -and (Test-Path -LiteralPath $bakExe)) {
-            Rename-Item -LiteralPath $bakExe -NewName $curName -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $curExe) {
+                try {
+                    Remove-Item -LiteralPath $curExe -Force -ErrorAction Stop
+                } catch {
+                    Write-Log "rollback failed to remove partial EXE: $($_.Exception.Message)"
+                }
+            }
+            try {
+                Rename-Item -LiteralPath $bakExe -NewName $curName -Force -ErrorAction Stop
+                Write-Log "rollback succeeded"
+            } catch {
+                Write-Log "rollback failed to restore backup EXE: $($_.Exception.Message)"
+            }
         }
         throw
     }

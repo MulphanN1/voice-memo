@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
+import ctypes
 from datetime import datetime
 import io
 import math
@@ -21,6 +23,27 @@ import soundfile as sf
 
 _PA_LOCK = threading.RLock()
 _TONE_CACHE: dict[str, bytes] = {}
+
+
+@contextmanager
+def _com_init():
+    """Ensure COM is initialized on Windows worker threads before PortAudio WASAPI calls."""
+    if sys.platform != "win32":
+        yield
+        return
+    hr = -1
+    try:
+        hr = int(ctypes.windll.ole32.CoInitializeEx(None, 0))
+    except Exception:
+        hr = -1
+    try:
+        yield
+    finally:
+        if hr in (0, 1):
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
 
 from store import (
     CREATE_NO_WINDOW,
@@ -236,6 +259,7 @@ class MicMonitor:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
         self._stream: sd.InputStream | None = None
         self.level = 0.0
         self.db = -96.0
@@ -251,39 +275,46 @@ class MicMonitor:
             self.db = max(db, self.db * 0.85 + db * 0.15) if db > -90 else -96.0
 
     def start(self, device_name: str = "") -> None:
-        self.stop()
-        try:
-            dev = resolve_device(device_name)
-        except Exception:
-            return
-        sr = int(dev["samplerate"] or 48000)
-        max_ch = max(1, min(2, int(dev["channels"] or 1)))
-        for ch in ([1, max_ch] if max_ch > 1 else [1]):
+        with self._op_lock:
+            self._stop_unlocked()
             try:
-                with _PA_LOCK:
-                    stream = sd.InputStream(
-                        device=dev["index"],
-                        samplerate=sr,
-                        channels=ch,
-                        dtype="float32",
-                        blocksize=max(512, int(sr * 0.05)),
-                        callback=self._cb,
-                    )
-                    stream.start()
-                with self._lock:
-                    self._stream = stream
-                    self.active = True
-                    self.level = 0.0
-                    self.db = -96.0
-                return
+                dev = resolve_device(device_name)
             except Exception:
-                pass
+                return
+            sr = int(dev["samplerate"] or 48000)
+            max_ch = max(1, min(2, int(dev["channels"] or 1)))
+            for ch in ([1, max_ch] if max_ch > 1 else [1]):
+                stream: sd.InputStream | None = None
+                try:
+                    with _com_init(), _PA_LOCK:
+                        stream = sd.InputStream(
+                            device=dev["index"],
+                            samplerate=sr,
+                            channels=ch,
+                            dtype="float32",
+                            blocksize=max(512, int(sr * 0.05)),
+                            callback=self._cb,
+                        )
+                        stream.start()
+                    with self._lock:
+                        self._stream = stream
+                        self.active = True
+                        self.level = 0.0
+                        self.db = -96.0
+                    return
+                except Exception:
+                    if stream is not None:
+                        with _PA_LOCK:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
 
     def read(self) -> tuple[float, float]:
         with self._lock:
             return self.level, self.db
 
-    def stop(self) -> None:
+    def _stop_unlocked(self) -> None:
         with self._lock:
             stream = self._stream
             self._stream = None
@@ -301,19 +332,29 @@ class MicMonitor:
                 except Exception:
                     pass
 
+    def stop(self) -> None:
+        with self._op_lock:
+            self._stop_unlocked()
+
 
 class AudioRecorder:
     def __init__(self, store: VoiceStore) -> None:
         self._store = store
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self.state = "idle"  # idle | recording | paused | saving
         self._stream: sd.InputStream | None = None
         self._wav: sf.SoundFile | None = None
+        self._active_audio = False
         self._tmp_wav: Path | None = None
+        self._session_id = ""
+        self._auto_stop_fired = False
         self.active_device = ""
         self.active_format = "ogg"
         self._sr = 48000
         self._frames = 0
+        self._status_frames = 0
         self.level = 0.0
         self.live_db = -96.0
         self.peak_db = -96.0
@@ -333,9 +374,30 @@ class AudioRecorder:
             norm = dbfs_to_norm(rms)
             db = 20.0 * math.log10(peak) if peak > 1e-6 else -96.0
 
+            with self._lock:
+                st = self.state
+            if st == "paused":
+                with self._lock:
+                    if self.state == "paused":
+                        self.level = norm * 0.2
+                        self.live_db = -96.0
+                return
+            if st != "recording":
+                return
+
+            with self._io_lock:
+                if not self._active_audio or self._wav is None:
+                    return
+                self._wav.write(np.clip(mono, -1.0, 1.0))
+                self._frames += int(frames)
+                cur_frames = self._frames
+                cur_sr = self._sr
+
             auto_stop = False
+            session_id = ""
             with self._lock:
                 if self.state == "recording":
+                    self._status_frames = cur_frames
                     self.level = norm
                     self.live_db = db
                     self.peak_db = max(self.peak_db, db)
@@ -343,100 +405,137 @@ class AudioRecorder:
                     if len(self._acc) >= 2:
                         self.levels.append(max(self._acc))
                         self._acc.clear()
-                    if self._wav is not None:
-                        self._wav.write(np.clip(mono, -1.0, 1.0))
-                        self._frames += int(frames)
-                        if self._frames >= MAX_RECORDING_SEC * self._sr:
-                            auto_stop = True
-                elif self.state == "paused":
-                    self.level = norm * 0.2
-                    self.live_db = -96.0
+                    if not self._auto_stop_fired and cur_frames >= MAX_RECORDING_SEC * cur_sr:
+                        self._auto_stop_fired = True
+                        session_id = self._session_id
+                        auto_stop = True
             if auto_stop:
-                threading.Thread(target=self._do_auto_stop, daemon=True).start()
+                threading.Thread(
+                    target=self._do_auto_stop, args=(session_id,), daemon=True
+                ).start()
         except Exception as exc:
             with self._lock:
                 self.last_error = f"Ошибка записи: {exc}"
 
-    def _do_auto_stop(self) -> None:
+    def _do_auto_stop(self, session_id: str | None = None) -> None:
         try:
-            rec = self.stop()
+            with self._op_lock:
+                with self._lock:
+                    if session_id is not None and self._session_id != session_id:
+                        return
+                    if self.state not in ("recording", "paused"):
+                        return
+                pending = self._begin_stop_unlocked()
+            rec = self.finish_stop(pending)
             if self.on_auto_stop:
                 self.on_auto_stop(rec, "")
+        except RuntimeError as exc:
+            if "не идёт" in str(exc):
+                return
+            if self.on_auto_stop:
+                self.on_auto_stop(None, str(exc))
         except Exception as exc:
             if self.on_auto_stop:
                 self.on_auto_stop(None, str(exc))
 
     def start(self) -> None:
-        with self._lock:
-            if self.state != "idle":
-                return
-            self.last_error = ""
+        with self._op_lock:
+            with self._lock:
+                if self.state != "idle":
+                    return
+                self.last_error = ""
 
-        dev = resolve_device(str(self._store.get("device_name", "")))
-        fmt = str(self._store.get("format", "ogg")).lower()
-        if fmt not in VALID_FORMATS or (fmt in ("ogg", "m4a") and not FFMPEG_PATH):
-            fmt = "wav"
+            dev = resolve_device(str(self._store.get("device_name", "")))
+            fmt = str(self._store.get("format", "ogg")).lower()
+            if fmt not in VALID_FORMATS or (fmt in ("ogg", "m4a") and not FFMPEG_PATH):
+                fmt = "wav"
 
-        tmp_wav = TMP_DIR / f"rec_{uuid.uuid4().hex[:10]}.wav"
-        sr = int(dev["samplerate"] or 48000)
-        max_ch = max(1, min(2, int(dev["channels"] or 1)))
-        blocksize = max(512, int(sr * 0.04))
+            tmp_wav = TMP_DIR / f"rec_{uuid.uuid4().hex[:10]}.wav"
+            sr = int(dev["samplerate"] or 48000)
+            max_ch = max(1, min(2, int(dev["channels"] or 1)))
+            blocksize = max(512, int(sr * 0.04))
 
-        wav = sf.SoundFile(str(tmp_wav), mode="w", samplerate=sr, channels=1, subtype="PCM_16")
-        stream: sd.InputStream | None = None
-        last_err: Exception | None = None
-        for ch_try in ([1, max_ch] if max_ch > 1 else [1]):
-            try:
-                with _PA_LOCK:
-                    stream = sd.InputStream(
-                        device=dev["index"],
-                        samplerate=sr,
-                        channels=ch_try,
-                        dtype="float32",
-                        blocksize=blocksize,
-                        callback=self._callback,
-                    )
-                    stream.start()
-                break
-            except Exception as exc:
-                last_err = exc
-                if stream is not None:
-                    with _PA_LOCK:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
-                    stream = None
-
-        if stream is None:
-            wav.close()
-            tmp_wav.unlink(missing_ok=True)
-            raise RuntimeError(f"Не удалось открыть «{dev['name']}»: {last_err}")
-
-        with self._lock:
-            self.state = "recording"
-            self._stream = stream
-            self._wav = wav
-            self._tmp_wav = tmp_wav
-            self.active_device = dev["name"]
-            self.active_format = fmt
-            self._sr = sr
-            self._frames = 0
-            self.level = 0.0
-            self.live_db = -96.0
-            self.peak_db = -96.0
-            self.levels = deque([0.0] * LEVEL_BARS, maxlen=LEVEL_BARS)
-            self._acc.clear()
-
-    def pause_toggle(self) -> str:
-        with self._lock:
-            if self.state == "recording":
-                self.state = "paused"
+            wav = sf.SoundFile(str(tmp_wav), mode="w", samplerate=sr, channels=1, subtype="PCM_16")
+            with self._io_lock:
+                self._wav = wav
+                self._frames = 0
+                self._active_audio = True
+            with self._lock:
+                self._session_id = uuid.uuid4().hex[:10]
+                self._auto_stop_fired = False
+                self._sr = sr
+                self._status_frames = 0
+                self._tmp_wav = tmp_wav
+                self.active_device = dev["name"]
+                self.active_format = fmt
                 self.level = 0.0
                 self.live_db = -96.0
-            elif self.state == "paused":
+                self.peak_db = -96.0
+                self.levels = deque([0.0] * LEVEL_BARS, maxlen=LEVEL_BARS)
+                self._acc.clear()
                 self.state = "recording"
-            return self.state
+
+            stream: sd.InputStream | None = None
+            last_err: Exception | None = None
+            for ch_try in ([1, max_ch] if max_ch > 1 else [1]):
+                try:
+                    with _com_init(), _PA_LOCK:
+                        stream = sd.InputStream(
+                            device=dev["index"],
+                            samplerate=sr,
+                            channels=ch_try,
+                            dtype="float32",
+                            blocksize=blocksize,
+                            callback=self._callback,
+                        )
+                        stream.start()
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if stream is not None:
+                        with _PA_LOCK:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+                        stream = None
+
+            if stream is None:
+                with self._io_lock:
+                    self._active_audio = False
+                    self._wav = None
+                    self._frames = 0
+                with self._lock:
+                    self.state = "idle"
+                    self._session_id = ""
+                    self._tmp_wav = None
+                    self.active_device = ""
+                wav.close()
+                tmp_wav.unlink(missing_ok=True)
+                raise RuntimeError(f"Не удалось открыть «{dev['name']}»: {last_err}")
+
+            with self._lock:
+                self._stream = stream
+
+    def pause_toggle(self) -> str:
+        with self._op_lock:
+            with self._lock:
+                cur_state = self.state
+            if cur_state == "recording":
+                with self._io_lock:
+                    self._active_audio = False
+                with self._lock:
+                    self.state = "paused"
+                    self.level = 0.0
+                    self.live_db = -96.0
+                return "paused"
+            if cur_state == "paused":
+                with self._io_lock:
+                    self._active_audio = True
+                with self._lock:
+                    self.state = "recording"
+                return "recording"
+            return cur_state
 
     def _close_io(self, stream: sd.InputStream | None, wav: sf.SoundFile | None) -> None:
         if stream is not None:
@@ -456,22 +555,29 @@ class AudioRecorder:
                 pass
 
     def cancel(self) -> None:
-        with self._lock:
-            if self.state not in ("recording", "paused"):
-                return
-            stream, wav, tmp_wav = self._stream, self._wav, self._tmp_wav
-            self._stream = None
-            self._wav = None
-            self._tmp_wav = None
-            self.state = "idle"
-            self._frames = 0
-            self.level = 0.0
-            self.live_db = -96.0
-            self.levels = deque([0.0] * LEVEL_BARS, maxlen=LEVEL_BARS)
-            self._acc.clear()
-        self._close_io(stream, wav)
-        if tmp_wav:
-            tmp_wav.unlink(missing_ok=True)
+        with self._op_lock:
+            with self._lock:
+                if self.state not in ("recording", "paused"):
+                    return
+                stream, tmp_wav = self._stream, self._tmp_wav
+                self._stream = None
+                self._tmp_wav = None
+                self.state = "idle"
+                self._session_id = ""
+                self._auto_stop_fired = False
+                self._status_frames = 0
+                self.level = 0.0
+                self.live_db = -96.0
+                self.levels = deque([0.0] * LEVEL_BARS, maxlen=LEVEL_BARS)
+                self._acc.clear()
+            with self._io_lock:
+                self._active_audio = False
+                wav = self._wav
+                self._wav = None
+                self._frames = 0
+            self._close_io(stream, wav)
+            if tmp_wav:
+                tmp_wav.unlink(missing_ok=True)
 
     def _encode(self, src_wav: Path, fmt: str, out_dir: Path) -> Path:
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -513,28 +619,39 @@ class AudioRecorder:
         if res.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
             dest.unlink(missing_ok=True)
             wav_dest = out_dir / f"{stamp}.wav"
+            widx = 1
+            while wav_dest.exists():
+                wav_dest = out_dir / f"{stamp}_{widx}.wav"
+                widx += 1
             shutil.move(str(src_wav), str(wav_dest))
             return wav_dest
 
         src_wav.unlink(missing_ok=True)
         return dest
 
-    def begin_stop(self) -> tuple[Path | None, str, str, int, int]:
-        """Atomically transition recording/paused -> saving and detach active stream."""
+    def _begin_stop_unlocked(self) -> tuple[Path | None, str, str, int, int]:
         with self._lock:
             if self.state not in ("recording", "paused"):
                 raise RuntimeError("Запись не идёт")
             self.state = "saving"
-            stream, wav, tmp_wav = self._stream, self._wav, self._tmp_wav
+            stream, tmp_wav = self._stream, self._tmp_wav
             self._stream = None
-            self._wav = None
             self._tmp_wav = None
             fmt = self.active_format
             dev_name = self.active_device
-            frames = self._frames
             sr = self._sr
+        with self._io_lock:
+            self._active_audio = False
+            wav = self._wav
+            self._wav = None
+            frames = self._frames
         self._close_io(stream, wav)
         return tmp_wav, fmt, dev_name, frames, sr
+
+    def begin_stop(self) -> tuple[Path | None, str, str, int, int]:
+        """Atomically transition recording/paused -> saving and detach active stream."""
+        with self._op_lock:
+            return self._begin_stop_unlocked()
 
     def finish_stop(self, pending: tuple[Path | None, str, str, int, int]) -> dict[str, Any]:
         tmp_wav, fmt, dev_name, frames, sr = pending
@@ -576,9 +693,13 @@ class AudioRecorder:
                 "peaks": peaks,
             }
         finally:
+            with self._io_lock:
+                self._frames = 0
             with self._lock:
                 self.state = "idle"
-                self._frames = 0
+                self._session_id = ""
+                self._auto_stop_fired = False
+                self._status_frames = 0
                 self.level = 0.0
                 self.live_db = -96.0
                 self.peak_db = -96.0
@@ -590,7 +711,7 @@ class AudioRecorder:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            elapsed = float(self._frames) / float(self._sr) if self._sr > 0 else 0.0
+            elapsed = float(self._status_frames) / float(self._sr) if self._sr > 0 else 0.0
             return {
                 "state": self.state,
                 "elapsed_sec": elapsed,
@@ -615,6 +736,7 @@ class AudioPlayer:
         self._pos = 0
         self._speed = 1.0
         self._orig_duration = 0.0
+        self._play_token = 0
         self.playing_file = ""
 
     def _decode(self, path: Path, speed: float = 1.0) -> tuple[np.ndarray, int]:
@@ -634,15 +756,29 @@ class AudioPlayer:
         arr = np.frombuffer(res.stdout, dtype=np.float32).reshape(-1, 1).copy()
         return arr, sr
 
-    def _start_stream_unlocked(self, key: str, samples: np.ndarray, sr: int, start_ratio: float) -> None:
-        self._samples = samples
-        self._sr = sr
-        self._pos = int(max(0.0, min(0.99, start_ratio)) * samples.shape[0])
-        self.playing_file = key
+    def _start_stream_unlocked(
+        self,
+        key: str,
+        samples: np.ndarray,
+        sr: int,
+        start_ratio: float,
+        speed: float,
+    ) -> None:
+        """Prepare playback state and start OutputStream OUTSIDE self._lock."""
+        with self._lock:
+            self._play_token += 1
+            token = self._play_token
+            self._samples = samples
+            self._sr = sr
+            self._pos = int(max(0.0, min(0.99, start_ratio)) * samples.shape[0])
+            self._speed = speed
+            self._orig_duration = (float(samples.shape[0]) / float(sr)) * speed
+            self.playing_file = key
+            self._stream = None
 
         def _cb(outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
             with self._lock:
-                if self._samples is None:
+                if self._play_token != token or self._samples is None:
                     outdata.fill(0)
                     raise sd.CallbackStop()
                 end = min(self._pos + frames, self._samples.shape[0])
@@ -663,22 +799,48 @@ class AudioPlayer:
 
         def _done() -> None:
             with self._lock:
-                if self.playing_file == key:
+                if self._play_token == token and self.playing_file == key:
                     self._stream = None
                     self._samples = None
                     self.playing_file = ""
                     self._pos = 0
+                    self._orig_duration = 0.0
 
-        with _PA_LOCK:
-            stream = sd.OutputStream(
-                samplerate=sr,
-                channels=samples.shape[1],
-                dtype="float32",
-                callback=_cb,
-                finished_callback=_done,
-            )
-            stream.start()
-        self._stream = stream
+        stream: sd.OutputStream | None = None
+        try:
+            with _com_init(), _PA_LOCK:
+                stream = sd.OutputStream(
+                    samplerate=sr,
+                    channels=samples.shape[1],
+                    dtype="float32",
+                    callback=_cb,
+                    finished_callback=_done,
+                )
+                stream.start()
+        except Exception:
+            if stream is not None:
+                with _PA_LOCK:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            with self._lock:
+                if self._play_token == token:
+                    self._stream = None
+                    self._samples = None
+                    self.playing_file = ""
+                    self._pos = 0
+                    self._orig_duration = 0.0
+            raise
+
+        superseded = False
+        with self._lock:
+            if self._play_token == token:
+                self._stream = stream
+            else:
+                superseded = True
+        if superseded:
+            self._close_stream(stream)
 
     def _close_stream(self, stream: sd.OutputStream | None) -> None:
         if stream is not None:
@@ -698,11 +860,10 @@ class AudioPlayer:
         with self._lock:
             if self.playing_file == key and self._stream is not None and start_ratio <= 0.001:
                 old_stream = self._detach_unlocked()
-                self._close_after = True
+                stopped = True
             else:
                 old_stream = self._detach_unlocked()
-                self._close_after = False
-            stopped = self._close_after
+                stopped = False
         self._close_stream(old_stream)
         if stopped:
             return False
@@ -710,10 +871,7 @@ class AudioPlayer:
         samples, sr = self._decode(path, speed=speed)
         if samples.shape[0] == 0:
             raise RuntimeError("Пустой аудиофайл")
-        with self._lock:
-            self._speed = speed
-            self._orig_duration = (float(samples.shape[0]) / float(sr)) * speed
-            self._start_stream_unlocked(key, samples, sr, start_ratio)
+        self._start_stream_unlocked(key, samples, sr, start_ratio, speed)
         return True
 
     def seek(self, ratio: float) -> None:
@@ -723,7 +881,6 @@ class AudioPlayer:
                 self._pos = int(r * self._samples.shape[0])
 
     def set_speed(self, speed: float) -> None:
-        old_stream: sd.OutputStream | None = None
         with self._lock:
             if abs(self._speed - speed) < 0.01:
                 return
@@ -732,16 +889,20 @@ class AudioPlayer:
                 return
             key = self.playing_file
             ratio = float(self._pos) / float(max(1, self._samples.shape[0]))
-            old_stream = self._detach_unlocked()
-        self._close_stream(old_stream)
+            cur_token = self._play_token
 
+        # Decode BEFORE stopping/detaching current stream so errors keep playback alive.
         samples, sr = self._decode(Path(key), speed=speed)
         if samples.shape[0] == 0:
             return
+
         with self._lock:
-            self._speed = speed
-            self._orig_duration = (float(samples.shape[0]) / float(sr)) * speed
-            self._start_stream_unlocked(key, samples, sr, ratio)
+            if self.playing_file != key or self._play_token != cur_token:
+                return
+            ratio = float(self._pos) / float(max(1, self._samples.shape[0]))
+            old_stream = self._detach_unlocked()
+        self._close_stream(old_stream)
+        self._start_stream_unlocked(key, samples, sr, ratio, speed)
 
     def progress(self) -> tuple[str, float, float, float]:
         """Returns (path, cur_sec_orig, total_sec_orig, ratio)."""
@@ -758,9 +919,11 @@ class AudioPlayer:
         self._close_stream(old_stream)
 
     def _detach_unlocked(self) -> sd.OutputStream | None:
+        self._play_token += 1
         stream = self._stream
         self._stream = None
         self._samples = None
         self.playing_file = ""
         self._pos = 0
+        self._orig_duration = 0.0
         return stream
