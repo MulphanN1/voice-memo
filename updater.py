@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -18,7 +20,10 @@ REPO_SLUG = "MulphanN1/voice-memo"
 LATEST_API_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 RELEASES_WEB_URL = f"https://github.com/{REPO_SLUG}/releases/latest"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 UPDATE_DIR = Path(tempfile.gettempdir()) / "VoiceMemoUpdate"
+UPDATE_LOG_PATH = UPDATE_DIR / "update.log"
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 def parse_version(tag: str) -> tuple[int, ...]:
@@ -36,9 +41,28 @@ def is_newer(remote_tag: str, current_version: str) -> bool:
     return r > c
 
 
-def _make_request(url: str, current_version: str, accept: str = "application/vnd.github+json") -> urllib.request.Request:
+def cleanup_old_backups() -> None:
+    """Silently remove leftover .exe.old backup after a successful self-update."""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        target_exe = Path(sys.executable).resolve()
+        backup_exe = target_exe.with_suffix(".exe.old")
+        if backup_exe.is_file():
+            backup_exe.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _make_request(
+    url: str,
+    current_version: str,
+    accept: str = "application/vnd.github+json",
+    method: str = "GET",
+) -> urllib.request.Request:
     return urllib.request.Request(
         url,
+        method=method,
         headers={
             "User-Agent": f"VoiceMemo/{current_version} (+https://github.com/{REPO_SLUG})",
             "Accept": accept,
@@ -46,8 +70,40 @@ def _make_request(url: str, current_version: str, accept: str = "application/vnd
     )
 
 
+def _resolve_latest_tag_redirect(current_version: str, timeout: float = 8.0) -> str:
+    """Rate-limit-free fallback (useful behind shared VPN IPs): reads /releases/latest redirect."""
+    req = _make_request(RELEASES_WEB_URL, current_version, accept="text/html", method="HEAD")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl() or ""
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    return m.group(1) if m else ""
+
+
+def _build_release_from_tag(tag: str, current_version: str) -> dict[str, Any]:
+    ver = tag.lstrip("vV")
+    exe_name = f"VoiceMemo-{tag}-Windows-x64.exe"
+    base = f"https://github.com/{REPO_SLUG}/releases/download/{tag}"
+    return {
+        "ok": True,
+        "source": "redirect_fallback",
+        "has_update": is_newer(tag, current_version),
+        "tag": tag,
+        "version": ver,
+        "current_version": current_version,
+        "html_url": f"https://github.com/{REPO_SLUG}/releases/tag/{tag}",
+        "notes": "",
+        "exe_name": exe_name,
+        "exe_url": f"{base}/{exe_name}",
+        "exe_size": 0,
+        "sums_url": f"{base}/SHA256SUMS.txt",
+        "is_frozen": bool(getattr(sys, "frozen", False)),
+        "error": "",
+    }
+
+
 def check_latest_release(current_version: str, timeout: float = 8.0) -> dict[str, Any]:
-    """Query GitHub latest release. Returns structured status dict (never raises)."""
+    """Query GitHub latest release (with HTML redirect fallback on API 403/429). Never raises."""
+    api_error = ""
     try:
         req = _make_request(LATEST_API_URL, current_version)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -55,9 +111,20 @@ def check_latest_release(current_version: str, timeout: float = 8.0) -> dict[str
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return {"ok": False, "has_update": False, "error": "Релизов пока нет"}
-        return {"ok": False, "has_update": False, "error": f"GitHub HTTP {exc.code}"}
+        api_error = f"GitHub HTTP {exc.code}"
+        data = None
     except Exception as exc:
-        return {"ok": False, "has_update": False, "error": f"Нет связи с GitHub: {exc}"}
+        api_error = f"Нет связи с GitHub: {exc}"
+        data = None
+
+    if data is None:
+        try:
+            tag = _resolve_latest_tag_redirect(current_version, timeout=timeout)
+            if tag:
+                return _build_release_from_tag(tag, current_version)
+        except Exception:
+            pass
+        return {"ok": False, "has_update": False, "error": api_error}
 
     tag = str(data.get("tag_name") or "").strip()
     if not tag:
@@ -77,6 +144,7 @@ def check_latest_release(current_version: str, timeout: float = 8.0) -> dict[str
     newer = is_newer(tag, current_version)
     return {
         "ok": True,
+        "source": "github_api",
         "has_update": newer,
         "tag": tag,
         "version": tag.lstrip("vV"),
@@ -130,7 +198,7 @@ def download_and_verify(
     total = int(release_info.get("exe_size") or 0)
     downloaded = 0
     req = _make_request(exe_url, current_version, accept="application/octet-stream")
-    with urllib.request.urlopen(req, timeout=60) as resp, tmp_exe.open("wb") as out:
+    with urllib.request.urlopen(req, timeout=90) as resp, tmp_exe.open("wb") as out:
         if total <= 0:
             cl = resp.headers.get("Content-Length")
             if cl and cl.isdigit():
@@ -167,56 +235,210 @@ def download_and_verify(
     return new_exe
 
 
+def _get_process_image_path(pid: int) -> str:
+    if os.name != "nt" or pid <= 0:
+        return ""
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value
+            return ""
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return ""
+
+
+def _get_matching_parent_pid(current_exe: Path) -> int:
+    """Return parent PID only if it is the exact same EXE (PyInstaller --onefile bootloader)."""
+    if os.name != "nt":
+        return 0
+    try:
+        ppid = os.getppid()
+        if ppid <= 0 or ppid == os.getpid():
+            return 0
+        parent_path = _get_process_image_path(ppid)
+        if parent_path and os.path.normcase(os.path.abspath(parent_path)) == os.path.normcase(str(current_exe)):
+            return ppid
+    except Exception:
+        pass
+    return 0
+
+
+_PS_SELF_REPLACE = r"""param(
+    [Parameter(Mandatory = $true)]
+    [string]$JobPath
+)
+
+$ErrorActionPreference = 'Stop'
+$job = Get-Content -LiteralPath $JobPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$logPath = [string]$job.log_path
+
+function Write-Log([string]$msg) {
+    try {
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8
+    } catch {}
+}
+
+function Show-UpdateError([string]$msg) {
+    if (-not $job.show_error_popup) { return }
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        $null = $ws.Popup("Voice Memo update failed:`n$msg`n`nLog: $logPath", 0, "Voice Memo - Update Error", 16)
+    } catch {}
+}
+
+function Wait-ExitSafe([int]$targetPid, [string]$expectedExe, [int]$timeoutSec) {
+    if ($targetPid -le 0) { return }
+    if ($expectedExe) {
+        try {
+            $gp = Get-Process -Id $targetPid -ErrorAction Stop
+            if ($gp.Path -and ($gp.Path.ToLowerInvariant() -ne $expectedExe.ToLowerInvariant())) {
+                Write-Log "Skip PID $targetPid (path mismatch: $($gp.Path))"
+                return
+            }
+        } catch { return }
+    }
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { return }
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+try {
+    $curExe = [string]$job.target_exe
+    $newFile = [string]$job.new_file
+    $appDir = [System.IO.Path]::GetDirectoryName($curExe)
+    $curName = [System.IO.Path]::GetFileName($curExe)
+    $bakName = "$curName.old"
+    $bakExe = "$curExe.old"
+
+    Write-Log "=== Update started: $curExe ==="
+    Wait-ExitSafe ([int]$job.pid) "" 20
+    if ([int]$job.parent_pid -gt 0) {
+        Wait-ExitSafe ([int]$job.parent_pid) $curExe 15
+    }
+    Start-Sleep -Milliseconds 600
+
+    $swapped = $false
+    $lastErr = ""
+    for ($try = 1; $try -le 25; $try++) {
+        try {
+            if (Test-Path -LiteralPath $bakExe) { Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $curExe) {
+                Rename-Item -LiteralPath $curExe -NewName $bakName -Force -ErrorAction Stop
+                $swapped = $true
+            }
+            $lastErr = ""
+            break
+        } catch {
+            $lastErr = $_.Exception.Message
+            Write-Log "rename attempt $try failed: $lastErr"
+            Start-Sleep -Milliseconds 1000
+        }
+    }
+    if ($lastErr) { throw "Failed to rename running EXE: $lastErr" }
+
+    try {
+        try {
+            Move-Item -LiteralPath $newFile -Destination $curExe -Force -ErrorAction Stop
+        } catch {
+            Copy-Item -LiteralPath $newFile -Destination $curExe -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path -LiteralPath $curExe)) { throw "New EXE missing after swap" }
+        Write-Log "swap succeeded"
+    } catch {
+        Write-Log "swap failed, rolling back: $($_.Exception.Message)"
+        if ($swapped -and (Test-Path -LiteralPath $bakExe)) {
+            Rename-Item -LiteralPath $bakExe -NewName $curName -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+
+    if ($job.relaunch) {
+        Start-Process -FilePath $curExe -WorkingDirectory $appDir | Out-Null
+    }
+    Start-Sleep -Milliseconds 2000
+    if (Test-Path -LiteralPath $bakExe) { Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue }
+    Write-Log "=== Update completed ==="
+    exit 0
+} catch {
+    Write-Log "FATAL: $($_.Exception.Message)"
+    Show-UpdateError $_.Exception.Message
+    exit 1
+} finally {
+    if ($JobPath -and (Test-Path -LiteralPath $JobPath)) {
+        Remove-Item -LiteralPath $JobPath -Force -ErrorAction SilentlyContinue
+    }
+}
+"""
+
+
+def write_update_job_and_script(
+    *,
+    target_exe: Path,
+    new_file: Path,
+    pid: int,
+    parent_pid: int = 0,
+    relaunch: bool = True,
+    show_error_popup: bool = True,
+    script_dir: Path | None = None,
+    log_path: Path | None = None,
+) -> tuple[Path, Path]:
+    base = script_dir or UPDATE_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    ps1_path = base / "apply_update.ps1"
+    job_path = base / "update_job.json"
+    job = {
+        "target_exe": str(target_exe.resolve()),
+        "new_file": str(new_file.resolve()),
+        "pid": int(pid),
+        "parent_pid": int(parent_pid),
+        "log_path": str((log_path or UPDATE_LOG_PATH).resolve()),
+        "relaunch": bool(relaunch),
+        "show_error_popup": bool(show_error_popup),
+    }
+    job_path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+    ps1_path.write_text(_PS_SELF_REPLACE, encoding="utf-8-sig")
+    return ps1_path, job_path
+
+
 def launch_self_replace_and_exit(new_exe: Path) -> None:
-    """Spawn a detached Windows updater script that waits for our PID to exit, swaps EXE, relaunches."""
+    """Spawn a detached PowerShell updater that waits for PID + bootloader, swaps EXE atomically, relaunches."""
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Самозамена доступна только в EXE-сборке")
 
     target_exe = Path(sys.executable).resolve()
-    backup_exe = target_exe.with_suffix(".exe.old")
-    pid = os.getpid()
-    cmd_path = UPDATE_DIR / "apply_update.cmd"
-
-    script = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal\r\n"
-        f'set "TARGET={target_exe}"\r\n'
-        f'set "NEWFILE={new_exe}"\r\n'
-        f'set "BACKUP={backup_exe}"\r\n'
-        f'set "PID={pid}"\r\n'
-        ":waitloop\r\n"
-        'tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto waitloop\r\n"
-        ")\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        'if exist "%BACKUP%" del /f /q "%BACKUP%" >nul 2>&1\r\n'
-        "set /a TRIES=0\r\n"
-        ":swaploop\r\n"
-        'move /y "%TARGET%" "%BACKUP%" >nul 2>&1\r\n'
-        "if errorlevel 1 (\r\n"
-        "  set /a TRIES+=1\r\n"
-        "  if %TRIES% lss 12 (\r\n"
-        "    timeout /t 1 /nobreak >nul\r\n"
-        "    goto swaploop\r\n"
-        "  )\r\n"
-        "  exit /b 1\r\n"
-        ")\r\n"
-        'move /y "%NEWFILE%" "%TARGET%" >nul 2>&1\r\n'
-        "if errorlevel 1 (\r\n"
-        '  move /y "%BACKUP%" "%TARGET%" >nul 2>&1\r\n'
-        "  exit /b 1\r\n"
-        ")\r\n"
-        'start "" "%TARGET%"\r\n'
-        "timeout /t 2 /nobreak >nul\r\n"
-        'del /f /q "%BACKUP%" >nul 2>&1\r\n'
-        'del /f /q "%~f0" >nul 2>&1\r\n'
+    ps1_path, job_path = write_update_job_and_script(
+        target_exe=target_exe,
+        new_file=new_exe,
+        pid=os.getpid(),
+        parent_pid=_get_matching_parent_pid(target_exe),
+        relaunch=True,
+        show_error_popup=True,
     )
-    cmd_path.write_bytes(script.encode("utf-8"))
     subprocess.Popen(
-        ["cmd.exe", "/c", str(cmd_path)],
-        creationflags=CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0),
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(ps1_path),
+            "-JobPath",
+            str(job_path),
+        ],
+        creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
         close_fds=True,
     )
