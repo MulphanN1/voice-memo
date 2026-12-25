@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+*.ogg
+*.wav
+*.m4a
+*.tmp
+settings.json
+meta.json
