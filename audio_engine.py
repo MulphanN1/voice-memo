@@ -4,17 +4,23 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime
+import io
 import math
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
+import wave
 from typing import Any, Callable
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
+
+_PA_LOCK = threading.RLock()
+_TONE_CACHE: dict[str, bytes] = {}
 
 from store import (
     CREATE_NO_WINDOW,
@@ -93,8 +99,9 @@ def compute_peaks_file(path: Path, bars: int = PEAK_BARS) -> list[float]:
 def list_input_devices() -> list[dict[str, Any]]:
     """Return deduplicated input devices, preferring Windows WASAPI."""
     try:
-        devices = sd.query_devices()
-        hostapis = sd.query_hostapis()
+        with _PA_LOCK:
+            devices = sd.query_devices()
+            hostapis = sd.query_hostapis()
     except Exception:
         return []
 
@@ -183,28 +190,45 @@ def resolve_device(requested: str, devices: list[dict[str, Any]] | None = None) 
     return devs[0]
 
 
-def play_tone(kind: str) -> None:
-    def _worker() -> None:
-        try:
-            sr = 44100
-            if kind == "start":
-                freqs = [(580.0, 0.04), (820.0, 0.05)]
-            elif kind == "stop":
-                freqs = [(740.0, 0.04), (500.0, 0.055)]
-            elif kind == "cancel":
-                freqs = [(420.0, 0.065)]
-            else:
-                freqs = [(660.0, 0.04)]
-            chunks: list[np.ndarray] = []
-            for hz, dur in freqs:
-                t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
-                env = np.sin(np.pi * t / dur) ** 0.7
-                chunks.append(0.10 * env * np.sin(2.0 * np.pi * hz * t))
-            sd.play(np.concatenate(chunks), samplerate=sr, blocking=True)
-        except Exception:
-            pass
+def _build_tone_wav(kind: str) -> bytes:
+    cached = _TONE_CACHE.get(kind)
+    if cached is not None:
+        return cached
+    sr = 44100
+    if kind == "start":
+        freqs = [(580.0, 0.04), (820.0, 0.05)]
+    elif kind == "stop":
+        freqs = [(740.0, 0.04), (500.0, 0.055)]
+    elif kind == "cancel":
+        freqs = [(420.0, 0.065)]
+    else:
+        freqs = [(660.0, 0.04)]
+    chunks: list[np.ndarray] = []
+    for hz, dur in freqs:
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        env = np.sin(np.pi * t / dur) ** 0.7
+        chunks.append(0.10 * env * np.sin(2.0 * np.pi * hz * t))
+    pcm = (np.clip(np.concatenate(chunks), -1.0, 1.0) * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    data = buf.getvalue()
+    _TONE_CACHE[kind] = data
+    return data
 
-    threading.Thread(target=_worker, daemon=True).start()
+
+def play_tone(kind: str) -> None:
+    """Play soft UI beep via Windows winsound (never touches PortAudio / sounddevice)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import winsound
+        winsound.PlaySound(_build_tone_wav(kind), winsound.SND_MEMORY | winsound.SND_ASYNC)
+    except Exception:
+        pass
 
 
 class MicMonitor:
@@ -236,15 +260,16 @@ class MicMonitor:
         max_ch = max(1, min(2, int(dev["channels"] or 1)))
         for ch in ([1, max_ch] if max_ch > 1 else [1]):
             try:
-                stream = sd.InputStream(
-                    device=dev["index"],
-                    samplerate=sr,
-                    channels=ch,
-                    dtype="float32",
-                    blocksize=max(512, int(sr * 0.05)),
-                    callback=self._cb,
-                )
-                stream.start()
+                with _PA_LOCK:
+                    stream = sd.InputStream(
+                        device=dev["index"],
+                        samplerate=sr,
+                        channels=ch,
+                        dtype="float32",
+                        blocksize=max(512, int(sr * 0.05)),
+                        callback=self._cb,
+                    )
+                    stream.start()
                 with self._lock:
                     self._stream = stream
                     self.active = True
@@ -266,14 +291,15 @@ class MicMonitor:
             self.level = 0.0
             self.db = -96.0
         if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+            with _PA_LOCK:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 class AudioRecorder:
@@ -361,23 +387,25 @@ class AudioRecorder:
         last_err: Exception | None = None
         for ch_try in ([1, max_ch] if max_ch > 1 else [1]):
             try:
-                stream = sd.InputStream(
-                    device=dev["index"],
-                    samplerate=sr,
-                    channels=ch_try,
-                    dtype="float32",
-                    blocksize=blocksize,
-                    callback=self._callback,
-                )
-                stream.start()
+                with _PA_LOCK:
+                    stream = sd.InputStream(
+                        device=dev["index"],
+                        samplerate=sr,
+                        channels=ch_try,
+                        dtype="float32",
+                        blocksize=blocksize,
+                        callback=self._callback,
+                    )
+                    stream.start()
                 break
             except Exception as exc:
                 last_err = exc
                 if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+                    with _PA_LOCK:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
                     stream = None
 
         if stream is None:
@@ -412,14 +440,15 @@ class AudioRecorder:
 
     def _close_io(self, stream: sd.InputStream | None, wav: sf.SoundFile | None) -> None:
         if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+            with _PA_LOCK:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         if wav is not None:
             try:
                 wav.close()
@@ -640,22 +669,43 @@ class AudioPlayer:
                     self.playing_file = ""
                     self._pos = 0
 
-        self._stream = sd.OutputStream(
-            samplerate=sr,
-            channels=samples.shape[1],
-            dtype="float32",
-            callback=_cb,
-            finished_callback=_done,
-        )
-        self._stream.start()
+        with _PA_LOCK:
+            stream = sd.OutputStream(
+                samplerate=sr,
+                channels=samples.shape[1],
+                dtype="float32",
+                callback=_cb,
+                finished_callback=_done,
+            )
+            stream.start()
+        self._stream = stream
+
+    def _close_stream(self, stream: sd.OutputStream | None) -> None:
+        if stream is not None:
+            with _PA_LOCK:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def toggle(self, path: Path, speed: float = 1.0, start_ratio: float = 0.0) -> bool:
         key = str(path)
+        old_stream: sd.OutputStream | None = None
         with self._lock:
             if self.playing_file == key and self._stream is not None and start_ratio <= 0.001:
-                self._stop_unlocked()
-                return False
-            self._stop_unlocked()
+                old_stream = self._detach_unlocked()
+                self._close_after = True
+            else:
+                old_stream = self._detach_unlocked()
+                self._close_after = False
+            stopped = self._close_after
+        self._close_stream(old_stream)
+        if stopped:
+            return False
 
         samples, sr = self._decode(path, speed=speed)
         if samples.shape[0] == 0:
@@ -673,6 +723,7 @@ class AudioPlayer:
                 self._pos = int(r * self._samples.shape[0])
 
     def set_speed(self, speed: float) -> None:
+        old_stream: sd.OutputStream | None = None
         with self._lock:
             if abs(self._speed - speed) < 0.01:
                 return
@@ -681,7 +732,8 @@ class AudioPlayer:
                 return
             key = self.playing_file
             ratio = float(self._pos) / float(max(1, self._samples.shape[0]))
-            self._stop_unlocked()
+            old_stream = self._detach_unlocked()
+        self._close_stream(old_stream)
 
         samples, sr = self._decode(Path(key), speed=speed)
         if samples.shape[0] == 0:
@@ -702,20 +754,13 @@ class AudioPlayer:
 
     def stop(self) -> None:
         with self._lock:
-            self._stop_unlocked()
+            old_stream = self._detach_unlocked()
+        self._close_stream(old_stream)
 
-    def _stop_unlocked(self) -> None:
+    def _detach_unlocked(self) -> sd.OutputStream | None:
         stream = self._stream
         self._stream = None
         self._samples = None
         self.playing_file = ""
         self._pos = 0
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+        return stream
